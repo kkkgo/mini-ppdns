@@ -65,6 +65,12 @@ impl RawArgs {
         self.seen.contains(name)
     }
 
+    /// Every flag given, in the order of [`FLAGS`].
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let all = FLAGS.iter().map(|(name, _)| *name);
+        all.filter(|name| self.was_set(name))
+    }
+
     /// The raw string value for a flag if it was present (may be empty; callers
     /// that want to treat empty as absent wrap this in `nonempty`).
     pub fn get_str(&self, name: &str) -> Option<&str> {

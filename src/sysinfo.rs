@@ -130,6 +130,45 @@ pub fn calculate_fallback_cache_size(main_cap: usize) -> usize {
     (main_cap / 4).max(MIN_FALLBACK_CACHE_SIZE)
 }
 
+/// The host's name, empty when it cannot be read.
+pub fn hostname() -> String {
+    read_line(std::path::Path::new("/proc/sys/kernel/hostname"))
+}
+
+/// Text that stays the same on this machine and differs on others, for telling
+/// apart devices configured alike: the address of a hardware network card, or
+/// where there is none to see (a container) the machine id and host name.
+pub fn machine_identity() -> String {
+    hardware_address(std::path::Path::new("/sys/class/net")).unwrap_or_else(|| {
+        let id = read_line(std::path::Path::new("/etc/machine-id"));
+        format!("{id}/{}", hostname())
+    })
+}
+
+/// The lowest hardware address among the network cards under `net`
+/// (`/sys/class/net`). Lowest rather than first, because the order cards are
+/// found in may change between boots; and only addresses the kernel does not
+/// report as random.
+fn hardware_address(net: &std::path::Path) -> Option<String> {
+    const RANDOM: &str = "1"; // NET_ADDR_RANDOM
+    std::fs::read_dir(net)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|card| {
+            card.join("device").exists()
+                && read_line(&card.join("type")) == "1" // ARPHRD_ETHER
+                && read_line(&card.join("addr_assign_type")) != RANDOM
+        })
+        .map(|card| read_line(&card.join("address")))
+        .filter(|addr| addr.bytes().any(|b| !matches!(b, b'0' | b':')))
+        .min()
+}
+
+fn read_line(path: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.trim().to_string()
+}
+
 /// Auto-detected private/loopback/link-local listen addresses on :53.
 pub fn get_private_ips() -> Vec<String> {
     collect_private_listen_addrs("53", true, true)
@@ -374,5 +413,39 @@ mod tests {
         fs.group("user.slice", "max", "1", V2);
         assert_eq!(cgroup_headroom(&fs.0, "0::/user.slice\n"), None);
         assert_eq!(cgroup_headroom(&fs.0, ""), None);
+    }
+
+    #[test]
+    fn a_machine_is_known_by_its_lowest_hardware_address() {
+        let root = std::env::temp_dir().join(format!("mini-ppdns-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let card = |name: &str, kind: &str, assigned: &str, address: &str, hardware: bool| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, text) in [
+                ("type", kind),
+                ("addr_assign_type", assigned),
+                ("address", address),
+            ] {
+                std::fs::write(dir.join(file), format!("{text}\n")).unwrap();
+            }
+            if hardware {
+                std::fs::create_dir(dir.join("device")).unwrap();
+            }
+        };
+        assert_eq!(hardware_address(&root), None, "nothing to read");
+        card("lo", "772", "0", "00:00:00:00:00:00", false);
+        card("br-lan", "1", "3", "02:00:00:00:00:01", false);
+        card("dummy0", "1", "1", "02:00:00:00:00:02", false);
+        card("wlan0", "1", "1", "02:00:00:00:00:03", true);
+        card("eth9", "1", "0", "00:00:00:00:00:00", true);
+        assert_eq!(hardware_address(&root), None, "none of these will last");
+        card("eth1", "1", "0", "a0:00:00:00:00:02", true);
+        card("eth0", "1", "3", "a0:00:00:00:00:01", true);
+        assert_eq!(
+            hardware_address(&root).as_deref(),
+            Some("a0:00:00:00:00:01")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

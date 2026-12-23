@@ -25,8 +25,6 @@ pub struct Config {
     pub trust_rcode: Vec<i32>,
     /// Interface every upstream socket is bound to; empty for none.
     pub out: String,
-    pub daemon: bool,
-    pub debug: bool,
 
     pub lease_file: Vec<String>,
     pub hosts_file: Vec<String>,
@@ -39,6 +37,8 @@ pub struct Config {
     pub pplog_server: String,
     pub pplog_level: i64,
     pub pplog_heart_beat: i64,
+    /// What the pplog server may do to the config file.
+    pub remote_config: RemoteConfig,
 
     pub hosts: HashMap<String, Vec<IpAddr>>,
     /// The name a `[hosts]` address answers reverse lookups with: the first
@@ -60,8 +60,6 @@ impl Default for Config {
             lite: "yes".to_string(),
             trust_rcode: Vec::new(),
             out: String::new(),
-            daemon: false,
-            debug: false,
             lease_file: Vec::new(),
             hosts_file: Vec::new(),
             boguspriv: true,
@@ -72,11 +70,23 @@ impl Default for Config {
             pplog_server: String::new(),
             pplog_level: 0,
             pplog_heart_beat: 0,
+            remote_config: RemoteConfig::No,
             hosts: HashMap::new(),
             hosts_ptr: HashMap::new(),
             hook: None,
         }
     }
+}
+
+/// What the pplog server may do to the config file, least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RemoteConfig {
+    /// Nothing: no control channel is opened.
+    No,
+    /// Read the file, and change all of it but the settings in [`LOCKED`].
+    Yes,
+    /// Change anything, `[hook]` commands included.
+    Full,
 }
 
 #[derive(Debug, Clone)]
@@ -108,26 +118,74 @@ impl Default for HookConfig {
     }
 }
 
-/// Parse an INI file into `cfg`, appending collection entries and overwriting
-/// scalar keys. Non-fatal issues are pushed onto `warnings`.
-pub fn parse_ini(path: &str, cfg: &mut Config, warnings: &mut Vec<String>) -> std::io::Result<()> {
-    let raw = std::fs::read_to_string(path)?;
-    // Drop a leading UTF-8 BOM if present (Windows editors add it).
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+/// The name a config line opens a section with, if it is a section header.
+/// Strips exactly one bracket per side.
+pub fn section_name(line: &str) -> Option<&str> {
+    line.trim().strip_prefix('[')?.strip_suffix(']')
+}
 
-    let mut section = String::new();
-    for line in raw.lines() {
+/// Every line of INI text that says something, trimmed, with the section it is
+/// in. Whatever reads a config file does so through this, and so agrees on
+/// what is in which section.
+fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    // Drop a leading UTF-8 BOM if present (Windows editors add it).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut section = "";
+    text.lines().filter_map(move |line| {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
+            return None;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            // Strip exactly one bracket per side.
-            section = line[1..line.len() - 1].to_string();
-            continue;
+        if let Some(name) = section_name(line) {
+            section = name;
+            return None;
         }
+        Some((section, line))
+    })
+}
 
-        match section.as_str() {
+/// Settings that [`RemoteConfig::Yes`] keeps in local hands, as section and
+/// key, no key meaning the whole section: whatever runs a command, names a
+/// file for this process to open, or decides who is in control.
+const LOCKED: [(&str, &str); 6] = [
+    ("hook", ""),
+    ("adv", "lease_file"),
+    ("adv", "hosts_file"),
+    ("pplog", "uuid"),
+    ("pplog", "server"),
+    ("pplog", "remote_config"),
+];
+
+/// The first of the [`LOCKED`] settings that is not written the same way in
+/// two versions of the config file.
+///
+/// This compares every line that sets one, not what they add up to: a line
+/// that a later one overrides has no effect now, but would come into force the
+/// day somebody on the device removes the later one.
+pub fn locked_change(old: &str, new: &str) -> Option<String> {
+    let lines = |text| {
+        let mut set: [Vec<(&str, &str)>; LOCKED.len()] = Default::default();
+        for (section, line) in entries(text) {
+            let Some((k, v)) = split_kv(line) else {
+                continue;
+            };
+            let is = |l: &(&str, &str)| l.0 == section && (l.1.is_empty() || l.1 == k);
+            if let Some(i) = LOCKED.iter().position(is) {
+                set[i].push((k, v));
+            }
+        }
+        set
+    };
+    let changed = std::iter::zip(lines(old), lines(new)).position(|(old, new)| old != new)?;
+    let (section, key) = LOCKED[changed];
+    Some(format!("[{section}] {key}").trim_end().to_string())
+}
+
+/// Parse INI text into `cfg`, appending collection entries and overwriting
+/// scalar keys. Non-fatal issues are pushed onto `warnings`.
+pub fn parse_ini(text: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
+    for (section, line) in entries(text) {
+        match section {
             "dns" => cfg.dns.push(line.to_string()),
             "fall" => cfg.fall.push(line.to_string()),
             "listen" => cfg.listen.push(line.to_string()),
@@ -139,7 +197,6 @@ pub fn parse_ini(path: &str, cfg: &mut Config, warnings: &mut Vec<String>) -> st
             other => warnings.push(format!("unknown config section, ignored: {other}")),
         }
     }
-    Ok(())
 }
 
 fn split_kv(line: &str) -> Option<(&str, &str)> {
@@ -248,6 +305,17 @@ fn parse_pplog(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
             Ok(n) if n >= 0 => cfg.pplog_heart_beat = n,
             _ => warnings.push(format!("invalid pplog heart_beat value, ignoring: {v}")),
         },
+        "remote_config" => {
+            cfg.remote_config = match v.to_ascii_lowercase().as_str() {
+                "full" => RemoteConfig::Full,
+                "no" | "0" | "false" => RemoteConfig::No,
+                word if parse_bool_word(word) => RemoteConfig::Yes,
+                _ => {
+                    warnings.push(format!("invalid pplog remote_config value, using no: {v}"));
+                    RemoteConfig::No
+                }
+            }
+        }
         _ => warnings.push(format!("unknown config key in [pplog], ignored: {k}")),
     }
 }
@@ -290,7 +358,6 @@ fn parse_hook(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     /// A `[hosts]` line's first name is the one its address answers reverse
     /// lookups with, like a hosts file's; a later line for the same address
@@ -332,21 +399,9 @@ mod tests {
     }
 
     fn parse_str(contents: &str) -> (Config, Vec<String>) {
-        let mut path = std::env::temp_dir();
-        let unique = format!(
-            "mini-ppdns-test-{}-{:p}.ini",
-            std::process::id(),
-            contents as *const _
-        );
-        path.push(unique);
-        {
-            let mut f = std::fs::File::create(&path).unwrap();
-            f.write_all(contents.as_bytes()).unwrap();
-        }
         let mut cfg = Config::default();
         let mut warnings = Vec::new();
-        parse_ini(path.to_str().unwrap(), &mut cfg, &mut warnings).unwrap();
-        let _ = std::fs::remove_file(&path);
+        parse_ini(contents, &mut cfg, &mut warnings);
         (cfg, warnings)
     }
 
@@ -415,5 +470,90 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("unknown config key in [adv]")));
+    }
+
+    #[test]
+    fn remote_config_is_off_unless_it_says_otherwise() {
+        let mode = |v: &str| {
+            let (cfg, warnings) = parse_str(&format!("[pplog]\nremote_config={v}\n"));
+            (cfg.remote_config, warnings.len())
+        };
+        assert_eq!(parse_str("[pplog]\n").0.remote_config, RemoteConfig::No);
+        for v in ["yes", "Yes", "1", "true"] {
+            assert_eq!(mode(v), (RemoteConfig::Yes, 0), "{v}");
+        }
+        for v in ["no", "0", "false", "NO"] {
+            assert_eq!(mode(v), (RemoteConfig::No, 0), "{v}");
+        }
+        assert_eq!(mode("full"), (RemoteConfig::Full, 0));
+        for v in ["", "y", "all", "yes please"] {
+            assert_eq!(mode(v), (RemoteConfig::No, 1), "{v:?} must not open it");
+        }
+        assert!(RemoteConfig::No < RemoteConfig::Yes && RemoteConfig::Yes < RemoteConfig::Full);
+    }
+
+    #[test]
+    fn a_locked_setting_is_noticed_wherever_it_is_written() {
+        const BASE: &str = "[dns]\n10.0.0.8\n[adv]\nqtime=250\nlease_file=/a\n\
+            [pplog]\nuuid=u\nserver=s:1\nremote_config=yes\n[hosts]\n1.2.3.4 a.lan\n\
+            [hook]\nexec=true\n";
+        let change = |from: &str, to: &str| {
+            let text = BASE.replace(from, to);
+            assert_ne!(text, BASE, "{from:?} is not there to be replaced");
+            locked_change(BASE, &text)
+        };
+        assert_eq!(locked_change(BASE, BASE), None);
+
+        for (from, to) in [
+            ("10.0.0.8", "10.0.0.9\ndns://%"),
+            ("qtime=250", "qtime=300\nout=eth0\naaaa=yes"),
+            ("server=s:1", "server=s:1\nlevel=4\nheart_beat=30"),
+            ("1.2.3.4 a.lan", "# none"),
+            ("exec=true", "# a comment\n\n  exec = true"),
+            ("[dns]\n", "\u{feff}[dns]\r\n"),
+            // Not a setting there, only a line that makes no sense.
+            ("10.0.0.8", "10.0.0.8\nlease_file=/b"),
+        ] {
+            assert_eq!(change(from, to), None, "{to:?}");
+        }
+
+        for (from, to, what) in [
+            ("exec=true", "exec=reboot", "[hook]"),
+            ("exec=true", "exec=true # reboot", "[hook]"),
+            ("exec=true", "exec=true\nswitch_main_exec=reboot", "[hook]"),
+            ("[hook]\nexec=true\n", "", "[hook]"),
+            (
+                "10.0.0.8",
+                "10.0.0.8\n[hook]\nretry_time=1\n[dns]",
+                "[hook]",
+            ),
+            // Without effect as long as the later line is there.
+            (
+                "1.2.3.4 a.lan",
+                "1.2.3.4 a.lan\n[hook]\nexec=x\n[hosts]",
+                "[hook]",
+            ),
+            ("server=s:1", "server=evil:1\nserver=s:1", "[pplog] server"),
+            (
+                "lease_file=/a",
+                "lease_file=/a\nlease_file=/dev/zero",
+                "[adv] lease_file",
+            ),
+            ("qtime=250", "hosts_file=/etc/shadow", "[adv] hosts_file"),
+            ("uuid=u", "uuid=v", "[pplog] uuid"),
+            ("server=s:1", "server=evil:1", "[pplog] server"),
+            (
+                "remote_config=yes",
+                "remote_config=full",
+                "[pplog] remote_config",
+            ),
+            (
+                "1.2.3.4 a.lan",
+                "[pplog]\nremote_config=no",
+                "[pplog] remote_config",
+            ),
+        ] {
+            assert_eq!(change(from, to).as_deref(), Some(what), "{to:?}");
+        }
     }
 }

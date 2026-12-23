@@ -7,6 +7,9 @@
 //! neither can starve the other) and stops cleanly when the shutdown watch
 //! flips. UDP sheds load by *dropping* excess datagrams (never stalling
 //! intake); TCP back-pressures only the offending connection.
+//!
+//! Sockets are borrowed, not owned: when another configuration takes over, its
+//! loops are already receiving on the same ones when these stop.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,12 +67,11 @@ fn is_shutdown(rx: &Shutdown) -> bool {
 /// inline — profiling showed per-datagram `tokio::spawn` dominating CPU on the
 /// hot path — and only queries needing upstream IO spawn a handler task.
 pub async fn serve_udp(
-    sock: UdpSocket,
+    sock: Arc<UdpSocket>,
     handler: Arc<Handler>,
     sem: Arc<Semaphore>,
     mut shutdown: Shutdown,
 ) {
-    let sock = Arc::new(sock);
     let mut buf = vec![0u8; UDP_RECV_BUF];
     let mut reply = Vec::with_capacity(usize::from(crate::dns::MAX_UDP_RESPONSE));
     loop {
@@ -128,7 +130,7 @@ pub async fn serve_udp(
 /// send a length prefix then stall — can't exhaust tasks/memory. This mirrors
 /// the UDP shed.
 pub async fn serve_tcp(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     handler: Arc<Handler>,
     sem: Arc<Semaphore>,
     conn_sem: Arc<Semaphore>,
@@ -155,9 +157,10 @@ pub async fn serve_tcp(
                 };
                 let handler = handler.clone();
                 let sem = sem.clone();
+                let shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     let _conn_permit = conn_permit;
-                    handle_tcp_conn(stream, unmap_ip(peer.ip()), handler, sem).await;
+                    handle_tcp_conn(stream, unmap_ip(peer.ip()), handler, sem, shutdown).await;
                 });
             }
         }
@@ -214,11 +217,15 @@ where
     }
 }
 
+/// Serve one connection until it goes idle, closes, or `shutdown` flips. The
+/// last matters for a client that never pauses: its connection would otherwise
+/// go on being answered by a configuration that has been replaced.
 async fn handle_tcp_conn(
     stream: TcpStream,
     client: std::net::IpAddr,
     handler: Arc<Handler>,
     sem: Arc<Semaphore>,
+    mut shutdown: Shutdown,
 ) {
     // Answers that finish while an earlier one is still unacknowledged must
     // not wait for the peer's delayed ACK.
@@ -233,7 +240,12 @@ async fn handle_tcp_conn(
     loop {
         let mut len_buf = [0u8; 2];
         // Idle timeout closes lingering connections.
-        match tokio::time::timeout(TCP_IDLE, rd.read_exact(&mut len_buf)).await {
+        let read = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            read = tokio::time::timeout(TCP_IDLE, rd.read_exact(&mut len_buf)) => read,
+        };
+        match read {
             Ok(Ok(_)) => {}
             _ => break, // idle, EOF, or error
         }
@@ -366,20 +378,28 @@ mod tests {
         })
     }
 
-    /// Start a TCP front-end on an ephemeral port; returns its address.
-    async fn serve_on(handler: Arc<Handler>) -> std::net::SocketAddr {
+    /// Start a TCP front-end on an ephemeral port; returns its address, and
+    /// what stops it.
+    async fn serve_until_told(
+        handler: Arc<Handler>,
+    ) -> (std::net::SocketAddr, watch::Sender<bool>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        // Kept alive for the test's duration.
-        std::mem::forget(tx);
         tokio::spawn(serve_tcp(
-            listener,
+            Arc::new(listener),
             handler,
             Arc::new(Semaphore::new(16)),
             Arc::new(Semaphore::new(16)),
             rx,
         ));
+        (addr, tx)
+    }
+
+    /// [`serve_until_told`] for as long as the test runs.
+    async fn serve_on(handler: Arc<Handler>) -> std::net::SocketAddr {
+        let (addr, tx) = serve_until_told(handler).await;
+        std::mem::forget(tx);
         addr
     }
 
@@ -428,6 +448,27 @@ mod tests {
             "the ready answer must come back first"
         );
         assert_eq!(msg_id(&second), 0x1111, "and the slow one after it");
+    }
+
+    /// Told to stop, a front-end answers what it has taken in and closes the
+    /// connection, instead of serving it for as long as the client keeps going.
+    #[tokio::test]
+    async fn a_connection_ends_with_its_front_end() {
+        let up = slow_upstream(Duration::from_millis(400)).await;
+        let (addr, stop) = serve_until_told(test_handler(vec![up])).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        send_query(&mut s, &query_bytes(0x1111, 1)).await;
+        send_query(&mut s, &query_bytes(0x2222, 28)).await;
+        // The second one is answered locally, so the first is taken in by now.
+        let ready = read_msg(&mut s).await.expect("the ready answer");
+        assert_eq!(msg_id(&ready), 0x2222);
+
+        let told = std::time::Instant::now();
+        stop.send(true).unwrap();
+        let answer = read_msg(&mut s).await.expect("the query under way");
+        assert_eq!(msg_id(&answer), 0x1111);
+        assert!(read_msg(&mut s).await.is_none(), "closed");
+        assert!(told.elapsed() < TCP_IDLE, "closed only for being idle");
     }
 
     /// RFC 7766 §6.2.4: a client that half-closes after asking still gets its

@@ -27,6 +27,11 @@ const MAX_HOOK_OUTPUT: usize = 64 * 1024;
 
 pub struct HookMonitor {
     pub cfg: HookConfig,
+    /// Whether the main DNS is down. A monitor that takes over from another
+    /// one shares its flag, and overlaps with it for a moment. So the flag is
+    /// the only record of the state: whoever changes it announces the change
+    /// and runs the switch command, once, and an outage that one monitor
+    /// announced is ended by the next.
     pub failed: Arc<AtomicBool>,
     pub cache: Arc<Cache>,
     pub pplog: Option<Arc<Reporter>>,
@@ -38,7 +43,6 @@ impl HookMonitor {
         let sleep_time = Duration::from_secs(self.cfg.sleep_time.max(1) as u64);
         let retry_time = Duration::from_secs(self.cfg.retry_time.max(1) as u64);
         let mut fail_count: i64 = 0;
-        let mut was_down = false;
 
         loop {
             let ok = tokio::select! {
@@ -48,9 +52,7 @@ impl HookMonitor {
             };
             let wait = if ok {
                 fail_count = 0;
-                if was_down {
-                    self.failed.store(false, Ordering::Relaxed);
-                    was_down = false;
+                if self.failed.swap(false, Ordering::Relaxed) {
                     log::info("[hook] main DNS recovered, switching back to main DNS");
                     if let Some(rep) = &self.pplog {
                         rep.report_event(SEVERITY_INFO, "[hook] main DNS recovered");
@@ -60,9 +62,7 @@ impl HookMonitor {
                 sleep_time
             } else {
                 fail_count += 1;
-                if fail_count >= self.cfg.count && !was_down {
-                    self.failed.store(true, Ordering::Relaxed);
-                    was_down = true;
+                if fail_count >= self.cfg.count && !self.failed.swap(true, Ordering::Relaxed) {
                     // Only the main cache: its entries came from the DNS we
                     // just declared dead, and everyone is about to read the
                     // fallback cache instead. The fallback cache is deliberately
@@ -334,6 +334,34 @@ mod tests {
                 .check()
                 .await
         );
+    }
+
+    /// The configuration may be replaced during an outage. The monitor that
+    /// takes over ends it, and one of two that overlap does so, not both.
+    #[tokio::test]
+    async fn an_outage_is_ended_once_by_whoever_monitors_then() {
+        let dir = crate::conffile::tests::Dir::new();
+        let told = dir.file("told", "");
+        let mut recovered = cfg("true");
+        recovered.switch_main_exec = format!("echo up >> '{}'", told.display());
+        let failed = Arc::new(AtomicBool::new(true));
+        let (stop, stopped) = watch::channel(false);
+        for _ in 0..2 {
+            let mut mon = monitor(recovered.clone());
+            mon.failed = failed.clone();
+            tokio::spawn(mon.run(stopped.clone()));
+        }
+        let text = || std::fs::read_to_string(&told).unwrap();
+        for _ in 0..500 {
+            if !text().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(text(), "up\n");
+        assert!(!failed.load(Ordering::Relaxed));
+        stop.send(true).unwrap();
     }
 
     #[tokio::test]

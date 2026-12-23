@@ -1,23 +1,26 @@
 // Copyright (c) 2026, https://blog.03k.org. All rights reserved.
 
-//! Encrypted UDP telemetry.
+//! Encrypted UDP telemetry, and the packets the control channel (see `remote`)
+//! shares with it. <https://github.com/kkkgo/pplog_spec> defines the protocol.
 //!
 //! Packet = `Magic "PL"(2) ++ KeyHint(4) ++ Nonce(12)` (the 18-byte cleartext
 //! header, also used as AEAD associated data) followed by
-//! `ChaCha20-Poly1305( SeqNum(4) ++ Level(1) ++ PayloadLen(2) ++ Payload )`.
-//! Key = `SHA-256(UUID)`, KeyHint = `SHA-256(UUID)[0:4]`, Nonce =
-//! `sessionID(8) ++ seq(4 BE)`.
+//! `ChaCha20-Poly1305( SeqNum(4) ++ Frame... )`, a frame being
+//! `Type(1) ++ Len(2) ++ Body`. KeyHint is the start of the key (see [`Peer`]
+//! for the keys) and Nonce = `SessionID(8) ++ SeqNum(4 BE)`. What is sent here
+//! is one frame per packet; the type of a query entry is its level.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::AeadInOut;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use domain::base::iana::Rtype;
 use domain::base::rdata::ComposeRecordData;
 use sha2::{Digest, Sha256};
+use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::dns::OwnedRecord;
@@ -26,14 +29,18 @@ const MAGIC0: u8 = 0x50; // 'P'
 const MAGIC1: u8 = 0x4C; // 'L'
 const HEADER_SIZE: usize = 18;
 const AEAD_OVERHEAD: usize = 16;
+/// SeqNum, and Type and Len of the one frame.
 const INNER_HEADER_SIZE: usize = 7;
 const MAX_PACKET_SIZE: usize = 1400;
-const MAX_INNER_PAYLOAD: usize = MAX_PACKET_SIZE - HEADER_SIZE - AEAD_OVERHEAD - INNER_HEADER_SIZE;
+const MAX_INNER_PAYLOAD: usize = room_in(MAX_PACKET_SIZE);
 const FLAG_IPV6: u8 = 1;
 /// Queued packets before telemetry starts dropping. Each is up to
 /// `MAX_PACKET_SIZE`, so this also bounds what a stalled collector can pin.
 const CHANNEL_SIZE: usize = 512;
 const WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// Least spacing between attempts to reach a collector that cannot be reached:
+/// each may cost a name lookup, and entries keep arriving meanwhile.
+const RECONNECT_GAP: Duration = Duration::from_secs(10);
 pub const SEVERITY_INFO: u8 = 1;
 pub const SEVERITY_WARN: u8 = 2;
 
@@ -47,6 +54,11 @@ pub const ROUTE_HOOK_FALL: u8 = 5;
 // Custom rcode bytes (outside the standard 0-23 range).
 pub const RCODE_TIMEOUT: u8 = 0xFE;
 pub const RCODE_NODATA: u8 = 0xFF;
+
+/// Room for the body of the one frame of a packet of `size` bytes.
+pub const fn room_in(size: usize) -> usize {
+    size - HEADER_SIZE - AEAD_OVERHEAD - INNER_HEADER_SIZE
+}
 
 /// Parse a UUID string (hyphens optional) into 16 bytes.
 pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
@@ -88,83 +100,228 @@ struct Outgoing {
     level: u8,
     payload: Vec<u8>,
 }
-/// Packet framing and AEAD sealing.
-///
-/// Owned by the sender task alone, which is what lets the nonce counter live
-/// without a lock and the per-packet buffers be reused: sealing a 40-byte
-/// payload costs microseconds, far more than everything else a report does,
-/// and the query path must not pay it.
-struct Sealer {
-    cipher: ChaCha20Poly1305,
-    key_hint: [u8; 4],
-    session_id: [u8; 8],
-    seq: u32,
-    /// Plaintext buffer, sealed in place, so a packet allocates nothing.
-    inner: Vec<u8>,
-    packet: Vec<u8>,
+
+/// The pplog server as one running configuration knows it: where it is, the
+/// keys its UUID stands for, and a session of our own. Whatever is sent under
+/// one configuration, by whichever task, belongs to that session, which is how
+/// the server can tell the device a query log comes from.
+pub struct Peer {
+    pub server: String,
+    pub uuid: [u8; 16],
+    /// Seals what this device sends.
+    up: Key,
+    /// Opens what the server sends. A key of its own, so that a packet of ours
+    /// sent back to us never passes for one from the server.
+    down: Key,
+    /// Session id, and number of the latest packet in it. Both together are a
+    /// packet's nonce, so no pair may be used twice.
+    latest: Mutex<([u8; 8], u32)>,
 }
-impl Sealer {
-    fn new(cipher: ChaCha20Poly1305, key_hint: [u8; 4]) -> Self {
-        Sealer {
-            cipher,
-            key_hint,
-            session_id: random8(),
-            seq: 0,
-            inner: Vec::with_capacity(MAX_PACKET_SIZE),
-            packet: Vec::with_capacity(MAX_PACKET_SIZE),
+
+#[derive(Clone)]
+struct Key {
+    cipher: ChaCha20Poly1305,
+    /// Its first bytes, which tell the receiver of a packet what key to use.
+    hint: [u8; 4],
+}
+
+impl Key {
+    /// The key for one direction, which `label` names.
+    fn derive(label: &[u8], uuid: &[u8; 16]) -> Key {
+        let key = Sha256::new()
+            .chain_update(label)
+            .chain_update(uuid)
+            .finalize();
+        Key {
+            cipher: ChaCha20Poly1305::new(&key),
+            hint: [key[0], key[1], key[2], key[3]],
         }
-    }
-    /// Frame `payload` into a packet and seal it. Returns the packet bytes,
-    /// valid until the next call.
-    fn seal(&mut self, level: u8, payload: &[u8]) -> Option<&[u8]> {
-        self.seq = self.seq.wrapping_add(1);
-        if self.seq == 0 {
-            // seq wrapped: a fresh session id keeps the nonce unique.
-            self.session_id = random8();
-            self.seq = 1;
-        }
-        let mut nonce = [0u8; 12];
-        nonce[..8].copy_from_slice(&self.session_id);
-        nonce[8..].copy_from_slice(&self.seq.to_be_bytes());
-        let mut header = [0u8; HEADER_SIZE];
-        header[0] = MAGIC0;
-        header[1] = MAGIC1;
-        header[2..6].copy_from_slice(&self.key_hint);
-        header[6..18].copy_from_slice(&nonce);
-        let Sealer {
-            cipher,
-            inner,
-            packet,
-            ..
-        } = self;
-        inner.clear();
-        inner.extend_from_slice(&self.seq.to_be_bytes());
-        inner.push(level);
-        inner.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        inner.extend_from_slice(payload);
-        // The header is the associated data, as the collector expects.
-        cipher
-            .encrypt_in_place(&Nonce::from(nonce), &header, inner)
-            .ok()?;
-        packet.clear();
-        packet.extend_from_slice(&header);
-        packet.extend_from_slice(inner);
-        Some(packet)
     }
 }
 
-pub struct Config {
-    pub uuid: String,
-    pub server: String,
-    pub level: i64,
-    pub heartbeat: i64,
+/// The frames of a packet, as type and body. One that claims to be longer than
+/// what is left ends the packet.
+pub struct Frames<'a>(&'a [u8]);
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = (u8, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&[kind, hi, lo], rest) = self.0.split_first_chunk::<3>()?;
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
+        let (body, rest) = rest.split_at_checked(len)?;
+        self.0 = rest;
+        Some((kind, body))
+    }
+}
+
+impl Peer {
+    pub fn new(server: &str, uuid: [u8; 16]) -> Peer {
+        Peer {
+            server: server.to_string(),
+            uuid,
+            up: Key::derive(b"", &uuid),
+            down: Key::derive(b"pplog-down", &uuid),
+            latest: Mutex::new((random8(), 0)),
+        }
+    }
+
+    /// The session id packets are sent under.
+    pub fn session(&self) -> [u8; 8] {
+        self.latest.lock().unwrap().0
+    }
+
+    fn next_number(&self) -> ([u8; 8], u32) {
+        let mut latest = self.latest.lock().unwrap();
+        latest.1 = latest.1.wrapping_add(1);
+        if latest.1 == 0 {
+            // Out of numbers: a fresh session id keeps the nonce unique.
+            *latest = (random8(), 1);
+        }
+        *latest
+    }
+
+    /// Seal one frame into `packet`, in place of what it held.
+    pub fn seal(&self, kind: u8, body: &[u8], packet: &mut Vec<u8>) -> Option<()> {
+        let (session, seq) = self.next_number();
+        packet.clear();
+        packet.extend_from_slice(&[MAGIC0, MAGIC1]);
+        packet.extend_from_slice(&self.up.hint);
+        packet.extend_from_slice(&session);
+        packet.extend_from_slice(&seq.to_be_bytes());
+        // The header ends here; the rest is encrypted.
+        packet.extend_from_slice(&seq.to_be_bytes());
+        packet.push(kind);
+        packet.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        packet.extend_from_slice(body);
+        let (header, inner) = packet.split_at_mut(HEADER_SIZE);
+        let nonce: [u8; 12] = header[6..].try_into().ok()?;
+        // The header is the associated data, as the collector expects.
+        let tag = self
+            .up
+            .cipher
+            .encrypt_inout_detached(&Nonce::from(nonce), header, inner.into())
+            .ok()?;
+        packet.extend_from_slice(&tag);
+        Some(())
+    }
+
+    /// Open a packet the server sealed, using `plain` for its content. `None`
+    /// for anything else, whatever it is.
+    pub fn open<'a>(&self, packet: &[u8], plain: &'a mut Vec<u8>) -> Option<Frames<'a>> {
+        let (header, sealed) = packet.split_at_checked(HEADER_SIZE)?;
+        if header[..2] != [MAGIC0, MAGIC1] || header[2..6] != self.down.hint {
+            return None;
+        }
+        let nonce: [u8; 12] = header[6..].try_into().ok()?;
+        plain.clear();
+        plain.extend_from_slice(sealed);
+        self.down
+            .cipher
+            .decrypt_in_place(&Nonce::from(nonce), header, plain)
+            .ok()?;
+        // The sequence number was authenticated with the header already.
+        Some(Frames(plain.get(4..)?))
+    }
+
+    /// Connect a socket to the server. A name standing for several addresses
+    /// is tried from its `nth` on, so a caller that hears nothing back can
+    /// move past one that accepts packets and drops them.
+    pub async fn connect(&self, nth: usize) -> std::io::Result<UdpSocket> {
+        let found = tokio::net::lookup_host(self.server.as_str()).await?;
+        let mut addrs: Vec<_> = found.collect();
+        if !addrs.is_empty() {
+            let first = nth % addrs.len();
+            addrs.rotate_left(first);
+        }
+        let mut failed = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for addr in addrs {
+            let any = if addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let connected = match UdpSocket::bind(any).await {
+                Ok(sock) => sock.connect(addr).await.map(|()| sock),
+                Err(e) => Err(e),
+            };
+            match connected {
+                Ok(sock) => return Ok(sock),
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed)
+    }
+
+    /// This device as the server sees it, for tests that play the server.
+    #[cfg(test)]
+    pub fn other_end(&self) -> Peer {
+        Peer {
+            server: String::new(),
+            uuid: self.uuid,
+            up: self.down.clone(),
+            down: self.up.clone(),
+            latest: Mutex::new((random8(), 0)),
+        }
+    }
+}
+
+/// The sender task's socket. It is connected when there is something to send,
+/// not at startup, and again after it fails: the network may come up after
+/// this process does, and a redialed uplink strands a connected socket on an
+/// address the host no longer has.
+struct Link {
+    peer: Arc<Peer>,
+    sock: Option<UdpSocket>,
+    /// When the last attempt to connect failed.
+    failed: Option<Instant>,
+}
+
+impl Link {
+    async fn socket(&mut self) -> Option<&UdpSocket> {
+        if self.sock.is_none() {
+            if self.failed.is_some_and(|at| at.elapsed() < RECONNECT_GAP) {
+                return None;
+            }
+            match self.peer.connect(0).await {
+                Ok(sock) => {
+                    self.sock = Some(sock);
+                    self.failed = None;
+                }
+                Err(e) => {
+                    if self.failed.is_none() {
+                        crate::log::warn(&format!(
+                            "pplog: cannot reach {}, will keep trying: {e}",
+                            self.peer.server
+                        ));
+                    }
+                    self.failed = Some(Instant::now());
+                }
+            }
+        }
+        self.sock.as_ref()
+    }
+
+    async fn send(&mut self, packet: &[u8]) {
+        let Some(sock) = self.socket().await else {
+            return;
+        };
+        let sent = tokio::time::timeout(WRITE_TIMEOUT, sock.send(packet)).await;
+        // A refusal is the collector's answer to an earlier packet: it is down,
+        // and the socket is as good as any other for when it is back.
+        if let Ok(Err(e)) = sent {
+            if e.kind() != std::io::ErrorKind::ConnectionRefused {
+                self.sock = None;
+            }
+        }
+    }
 }
 
 /// Best-effort encrypted UDP reporter.
 ///
-/// The query path only encodes a payload and queues it: framing, nonce
-/// assignment and AEAD sealing all run in the sender task (see [`Sealer`]),
-/// off the receive loop that answers clients.
+/// The query path only encodes a payload and queues it. Framing and sealing
+/// (see [`Peer::seal`]) cost far more than everything else a report does, and
+/// run in the sender task, off the receive loop that answers clients.
 pub struct Reporter {
     level: u8,
     tx: mpsc::Sender<Outgoing>,
@@ -175,55 +332,42 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    /// Build a reporter and start its sender (and heartbeat) tasks. Returns None
-    /// if the config is incomplete/invalid or the socket can't be set up.
-    pub async fn new(cfg: Config) -> Option<Arc<Reporter>> {
-        if cfg.server.is_empty() || cfg.uuid.is_empty() {
-            return None;
-        }
-        if !(1..=5).contains(&cfg.level) {
-            crate::log::error(&format!("pplog: level must be 1-5, got {}", cfg.level));
-            return None;
-        }
-        let uuid = parse_uuid(&cfg.uuid).or_else(|| {
-            crate::log::error("pplog: invalid UUID");
-            None
-        })?;
-        let hash = Sha256::digest(uuid);
-        let cipher = ChaCha20Poly1305::new_from_slice(&hash).ok()?;
-        let mut key_hint = [0u8; 4];
-        key_hint.copy_from_slice(&hash[..4]);
-
-        // Match the socket family to the server (v6 literal → bind [::]).
-        let bind = match cfg.server.parse::<SocketAddr>() {
-            Ok(SocketAddr::V6(_)) => "[::]:0",
-            _ => "0.0.0.0:0",
-        };
-        let sock = tokio::net::UdpSocket::bind(bind).await.ok()?;
-        sock.connect(&cfg.server).await.ok()?;
-
+    /// Build a reporter for `peer` at `level` (1-5) and start its sender and
+    /// heartbeat tasks. Both end once the reporter is dropped, after sending
+    /// what is already queued.
+    pub fn new(peer: Arc<Peer>, level: u8, heartbeat_secs: i64) -> Arc<Reporter> {
         let (tx, mut rx) = mpsc::channel::<Outgoing>(CHANNEL_SIZE);
+        let mut link = Link {
+            peer,
+            sock: None,
+            failed: None,
+        };
         tokio::spawn(async move {
-            let mut sealer = Sealer::new(cipher, key_hint);
+            // One buffer for every packet, so sending one allocates nothing.
+            let mut packet = Vec::with_capacity(MAX_PACKET_SIZE);
             while let Some(msg) = rx.recv().await {
-                if let Some(pkt) = sealer.seal(msg.level, &msg.payload) {
-                    let _ = tokio::time::timeout(WRITE_TIMEOUT, sock.send(pkt)).await;
+                if link
+                    .peer
+                    .seal(msg.level, &msg.payload, &mut packet)
+                    .is_some()
+                {
+                    link.send(&packet).await;
                 }
             }
         });
 
         let reporter = Arc::new(Reporter {
-            level: cfg.level as u8,
+            level,
             tx,
             last_report: AtomicU32::new(0),
-            heartbeat_secs: cfg.heartbeat.max(0),
+            heartbeat_secs: heartbeat_secs.max(0),
         });
 
         if reporter.heartbeat_secs > 0 && reporter.level >= 2 {
-            let r = reporter.clone();
-            tokio::spawn(async move { r.heartbeat_loop().await });
+            let interval = Duration::from_secs(reporter.heartbeat_secs as u64);
+            tokio::spawn(heartbeat_loop(Arc::downgrade(&reporter), interval));
         }
-        Some(reporter)
+        reporter
     }
 
     pub fn level(&self) -> u8 {
@@ -268,21 +412,29 @@ impl Reporter {
         let payload = encode::encode_event(severity, msg, now_secs());
         slot.send(Outgoing { level: 5, payload });
     }
-    async fn heartbeat_loop(self: Arc<Self>) {
-        let interval = Duration::from_secs(self.heartbeat_secs as u64);
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let msg = format!("[pplog] heart_beat={}", self.heartbeat_secs);
-        loop {
-            tick.tick().await;
-            // Skip if a real report already proved liveness this interval.
-            let last = self.last_report.load(Ordering::Relaxed);
-            let now = now_secs();
-            if last > 0 && now >= last && (now - last) < self.heartbeat_secs as u32 {
-                continue;
-            }
-            self.report_event(SEVERITY_INFO, &msg);
+
+    fn heartbeat(&self) {
+        // Skip if a real report already proved liveness this interval.
+        let last = self.last_report.load(Ordering::Relaxed);
+        let now = now_secs();
+        if last > 0 && now >= last && (now - last) < self.heartbeat_secs as u32 {
+            return;
         }
+        let msg = format!("[pplog] heart_beat={}", self.heartbeat_secs);
+        self.report_event(SEVERITY_INFO, &msg);
+    }
+}
+
+/// Holds the reporter only while it beats, so that it can go away.
+async fn heartbeat_loop(reporter: Weak<Reporter>, interval: Duration) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let Some(reporter) = reporter.upgrade() else {
+            return;
+        };
+        reporter.heartbeat();
     }
 }
 
@@ -662,29 +814,20 @@ mod tests {
         reporter.report(&entry);
         let outgoing = rx.try_recv().expect("query queued");
         assert_eq!(reporter.level(), configured_level);
-        let key = Sha256::digest([0x12u8; 16]);
-        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
-        let mut sealer = Sealer::new(cipher.clone(), key[..4].try_into().unwrap());
-        let packet = sealer.seal(outgoing.level, &outgoing.payload).unwrap();
+        let peer = Peer::new("", [0x12; 16]);
+        let (mut packet, mut plain) = (Vec::new(), Vec::new());
+        peer.seal(outgoing.level, &outgoing.payload, &mut packet)
+            .unwrap();
         assert!(packet.len() <= MAX_PACKET_SIZE);
-        let nonce: [u8; 12] = packet[6..18].try_into().unwrap();
-        let plaintext = cipher
-            .decrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: &packet[HEADER_SIZE..],
-                    aad: &packet[..HEADER_SIZE],
-                },
-            )
+        let collector = peer.other_end();
+        let mut frames = collector
+            .open(&packet, &mut plain)
             .expect("collector decrypts query");
-        let payload = &plaintext[INNER_HEADER_SIZE..];
-        assert_eq!(
-            usize::from(u16::from_be_bytes([plaintext[5], plaintext[6]])),
-            payload.len(),
-            "declared payload length"
-        );
-        assert_eq!(plaintext[4], expected_level, "advertised query level");
-        assert_eq!(query_section_counts(payload, plaintext[4]), expected_counts);
+        let (level, payload) = frames.next().expect("a frame");
+        assert!(frames.next().is_none(), "one frame per packet");
+        assert_eq!(payload.len(), outgoing.payload.len());
+        assert_eq!(level, expected_level, "advertised query level");
+        assert_eq!(query_section_counts(payload, level), expected_counts);
     }
 
     #[test]
@@ -794,17 +937,16 @@ mod tests {
         assert_eq!(out[up_len_idx] as usize, "1.1.1.1:53".len());
     }
 
+    /// Seal through production code and take the packet apart by hand, the way
+    /// the specification describes it.
     #[test]
-    fn the_sealer_frames_what_a_collector_decrypts() {
-        // Seal through the production sealer and take it apart the way the
-        // collector does: header as associated data, then the inner framing.
+    fn a_sealed_packet_is_what_a_collector_decrypts() {
         let uuid = parse_uuid("00112233445566778899aabbccddeeff").unwrap();
         let hash = Sha256::digest(uuid);
         let cipher = ChaCha20Poly1305::new_from_slice(&hash).unwrap();
-        let mut key_hint = [0u8; 4];
-        key_hint.copy_from_slice(&hash[..4]);
-        let mut sealer = Sealer::new(cipher.clone(), key_hint);
+        let peer = Peer::new("", uuid);
         let mut seen_nonces = std::collections::HashSet::new();
+        let mut pkt = Vec::new();
         for (i, payload) in [
             b"hello-telemetry".to_vec(),
             Vec::new(),
@@ -815,13 +957,14 @@ mod tests {
         .enumerate()
         {
             let level = (i as u8 % 5) + 1;
-            let pkt = sealer.seal(level, &payload).expect("sealed").to_vec();
+            peer.seal(level, &payload, &mut pkt).expect("sealed");
             assert!(
                 pkt.len() <= MAX_PACKET_SIZE,
                 "packet {i} overruns the datagram"
             );
             assert_eq!(&pkt[..2], &[MAGIC0, MAGIC1]);
             assert_eq!(&pkt[2..6], &hash[..4], "key hint");
+            assert_eq!(pkt[6..14], peer.session(), "session id");
             let header = &pkt[..HEADER_SIZE];
             let mut nonce = [0u8; 12];
             nonce.copy_from_slice(&pkt[6..18]);
@@ -848,6 +991,158 @@ mod tests {
             assert_eq!(&pt[INNER_HEADER_SIZE..], &payload[..]);
         }
     }
+
+    #[test]
+    fn only_the_servers_packets_open() {
+        let device = Peer::new("", [7; 16]);
+        let server = device.other_end();
+        let mut packet = Vec::new();
+        let opens = |packet: &[u8]| {
+            let mut plain = Vec::new();
+            let frames = device.open(packet, &mut plain);
+            frames.map(|f| {
+                f.map(|(kind, body)| (kind, body.to_vec()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        server.seal(31, b"command", &mut packet).unwrap();
+        assert_eq!(opens(&packet), Some(vec![(31, b"command".to_vec())]));
+
+        // Any bit of it changed, or any of it missing.
+        for i in 0..packet.len() {
+            let mut bad = packet.clone();
+            bad[i] ^= 1;
+            assert_eq!(opens(&bad), None, "byte {i} changed");
+            assert_eq!(opens(&packet[..i]), None, "cut at {i}");
+        }
+        let mut long = packet.clone();
+        long.push(0);
+        assert_eq!(opens(&long), None);
+
+        // Our own packet sent back to us, and a server of another UUID.
+        device.seal(31, b"command", &mut packet).unwrap();
+        assert_eq!(opens(&packet), None, "reflected");
+        packet[2..6].copy_from_slice(&device.down.hint);
+        assert_eq!(opens(&packet), None, "with a forged hint");
+        let stranger = Peer::new("", [8; 16]).other_end();
+        stranger.seal(31, b"command", &mut packet).unwrap();
+        assert_eq!(opens(&packet), None, "another UUID");
+    }
+
+    /// The packets in the protocol document's appendix. They come from another
+    /// implementation, so they check keys, framing and sealing alike.
+    #[test]
+    fn packets_are_the_ones_in_the_document() {
+        let uuid = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let device = Peer::new("", uuid);
+        let server = device.other_end();
+        *device.latest.lock().unwrap() = ([1, 2, 3, 4, 5, 6, 7, 8], 0);
+        *server.latest.lock().unwrap() = ([17, 18, 19, 20, 21, 22, 23, 24], 0);
+
+        let event = encode::encode_event(SEVERITY_INFO, "hello", 1_700_000_000);
+        let status = unhex(
+            "01 a1a2a3a4a5a6a7a8 00 00000e10 7668561a909d4a1c 7668561a909d4a1c
+             00000007 03 7668561a909d4a1c 0000 06 726f75746572
+             0a 6d696e692d7070646e73 03 312e30 09 646e732c7174696d65",
+        );
+        let command = unhex("0102030405060708 00000009 02 7668561a909d4a1c 00000006 00000064");
+        let reply = unhex("00000009 02 00 00000006 31302e302e302e380a");
+        let mut packet = Vec::new();
+        for (from, kind, body, want) in [
+            (
+                &device,
+                5,
+                &event,
+                "504ca8faed6a010203040506070800000001b96263ae5c3e7078bcdfa8616a7993c813458134956b
+                 a08a48b8a50394b12c2488",
+            ),
+            (
+                &device,
+                30,
+                &status,
+                "504ca8faed6a0102030405060708000000028e99676cd65f74991e6d21452eb0fe05b5edc9ab3103
+                 9631ab0430db844b3c3ac1cabc188250e3ff30ca64db8bd10c7a2abcef3ed5cf8e99cd637d863b44
+                 87844fec36d36d6821a8dd6b3a65460c5abd1dc96eb42a03bdcfa3939b87edd8cf3dcef61afb",
+            ),
+            (
+                &server,
+                31,
+                &command,
+                "504ce51924f6111213141516171800000001b65f71cfcde6b047b5cb14f01ff717c9eaf160318413
+                 515a8bb332bc4cec9d174226e3d372398646241d9c0b56636bb2af968bcd",
+            ),
+            (
+                &device,
+                32,
+                &reply,
+                "504ca8faed6a0102030405060708000000034f61f63cd86dec66a707619496333227f86ec1cfcc34
+                 e6e3ee19f2240c73cc0342a926746def29c8a50f",
+            ),
+        ] {
+            from.seal(kind, body, &mut packet).unwrap();
+            assert_eq!(packet, unhex(want), "type {kind}");
+        }
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
+        let byte = |two: &[u8]| u8::from_str_radix(std::str::from_utf8(two).unwrap(), 16);
+        digits.chunks(2).map(|two| byte(two).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_packet_is_read_frame_by_frame_until_one_does_not_fit() {
+        let frames = |bytes: &[u8]| -> Vec<(u8, usize)> {
+            Frames(bytes)
+                .map(|(kind, body)| (kind, body.len()))
+                .collect()
+        };
+        assert_eq!(frames(&[]), []);
+        assert_eq!(
+            frames(&[9, 0, 2, 1, 1, 8, 0, 0, 7, 0, 1, 5]),
+            [(9, 2), (8, 0), (7, 1)]
+        );
+        assert_eq!(frames(&[9, 0, 1, 1, 8, 0, 2, 1]), [(9, 1)], "cut short");
+        assert_eq!(
+            frames(&[9, 0, 1, 1, 8, 0]),
+            [(9, 1)],
+            "no room for a header"
+        );
+        assert_eq!(frames(&[9, 0xff, 0xff, 1]), []);
+    }
+
+    #[tokio::test]
+    async fn a_reporter_sends_once_the_collector_can_be_reached() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let peer = Arc::new(Peer::new(&addr, [9; 16]));
+        let collector = peer.other_end();
+        let reporter = Reporter::new(peer.clone(), 2, 0);
+        reporter.report_event(SEVERITY_WARN, "first");
+        reporter.report_event(SEVERITY_INFO, "second");
+        // What is queued is sent even though nobody holds the reporter any more.
+        drop(reporter);
+        let (mut buf, mut plain) = ([0u8; 1500], Vec::new());
+        for want in ["first", "second"] {
+            let recv = server.recv_from(&mut buf);
+            let (n, _) = tokio::time::timeout(Duration::from_secs(5), recv)
+                .await
+                .expect("a packet")
+                .unwrap();
+            let mut frames = collector.open(&buf[..n], &mut plain).unwrap();
+            let (kind, body) = frames.next().unwrap();
+            assert_eq!((kind, &body[5..]), (5, want.as_bytes()));
+        }
+        // The sender task held the last other handle; it is gone with it.
+        for _ in 0..500 {
+            if Arc::strong_count(&peer) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the sender task outlived its reporter");
+    }
+
     #[test]
     fn an_over_long_name_is_capped_to_the_length_byte() {
         // Every byte escapes to four, so this renders far past 255 and the
@@ -929,16 +1224,17 @@ mod tests {
 
     #[test]
     fn a_wrapped_sequence_starts_a_new_session() {
-        let hash = Sha256::digest(parse_uuid("00112233445566778899aabbccddeeff").unwrap());
-        let cipher = ChaCha20Poly1305::new_from_slice(&hash).unwrap();
-        let mut sealer = Sealer::new(cipher, [0; 4]);
-        sealer.seq = u32::MAX - 1;
-        let before = sealer.session_id;
-        let last = sealer.seal(1, b"x").expect("sealed")[6..18].to_vec();
-        assert_eq!(&last[8..], &u32::MAX.to_be_bytes());
-        let wrapped = sealer.seal(1, b"x").expect("sealed")[6..18].to_vec();
+        let peer = Peer::new("", [1; 16]);
+        let before = peer.session();
+        peer.latest.lock().unwrap().1 = u32::MAX - 1;
+        let mut packet = Vec::new();
+        peer.seal(1, b"x", &mut packet).expect("sealed");
+        assert_eq!(packet[6..14], before);
+        assert_eq!(packet[14..18], u32::MAX.to_be_bytes());
         // Reusing (session id, seq) would reuse a nonce, which breaks the AEAD.
-        assert_eq!(&wrapped[8..], &1u32.to_be_bytes(), "seq restarts at 1");
-        assert_ne!(&wrapped[..8], &before[..], "with a fresh session id");
+        peer.seal(1, b"x", &mut packet).expect("sealed");
+        assert_eq!(packet[14..18], 1u32.to_be_bytes(), "seq restarts at 1");
+        assert_ne!(packet[6..14], before, "with a fresh session id");
+        assert_eq!(packet[6..14], peer.session());
     }
 }
