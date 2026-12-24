@@ -1,29 +1,43 @@
+[workspace]
+members = ["core"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.87"
+license = "GPL-3.0"
+
+[workspace.dependencies]
+chacha20poly1305 = "0.11.0"
+domain = "0.12.1"
+if-addrs = "0.13"
+libc = "0.2.186"
+sha2 = "0.11.0"
+tokio = { version = "1.52.3", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+
 [package]
 name = "mini-ppdns"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.87"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Tiny DNS failover forwarder"
-license = "GPL-3.0"
 
 [[bin]]
 name = "mini-ppdns"
 path = "src/main.rs"
 
 [dependencies]
-chacha20poly1305 = "0.11.0"
-domain = "0.12.1"
-getrandom = "0.4.3"
-# Already in the tree through `domain`. The cache's `HashTable` exposes its
-# buckets, which is what uniform eviction sampling draws from.
-hashbrown = { version = "0.17", default-features = false }
-if-addrs = "0.13"
-libc = "0.2.186"
-socket2 = "0.6"
-sha2 = "0.11.0"
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "process"] }
+ppdns-core = { path = "core" }
+domain.workspace = true
+if-addrs.workspace = true
+libc.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "process"] }
 
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }
+
+[dev-dependencies]
+chacha20poly1305.workspace = true
+sha2.workspace = true
 
 [features]
 profiling = ["dep:pprof"]

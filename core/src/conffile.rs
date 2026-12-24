@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use crate::config::section_name;
+use crate::ini::section_name;
 
 /// Names one exact content: the first eight bytes of its SHA-256.
 pub type Rev = [u8; 8];
@@ -39,8 +39,16 @@ impl Document {
         Document { text, rev }
     }
 
+    /// A file that is not UTF-8 is refused rather than repaired: it may be
+    /// written back, and a repair would put other bytes in it.
     pub fn read(path: &Path) -> std::io::Result<Document> {
-        std::fs::read_to_string(path).map(Document::new)
+        let text = std::fs::read_to_string(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => {
+                std::io::Error::new(e.kind(), "it is not UTF-8 text; save it as UTF-8")
+            }
+            _ => e,
+        })?;
+        Ok(Document::new(text))
     }
 }
 
@@ -417,10 +425,11 @@ pub mod tests {
     pub struct Dir(PathBuf);
 
     impl Dir {
+        #[allow(clippy::new_without_default)]
         pub fn new() -> Dir {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
-                "mini-ppdns-conffile-{}-{}",
+                "ppdns-core-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
@@ -452,6 +461,15 @@ pub mod tests {
 
     fn doc(text: &str) -> Arc<Document> {
         Arc::new(Document::new(text.to_string()))
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_refused_with_a_way_out() {
+        let dir = Dir::new();
+        let path = dir.file("a.ini", "");
+        std::fs::write(&path, b"# \xd6\xf7 DNS\n[dns]\n10.0.0.1\n").unwrap();
+        let error = Document::read(&path).err().expect("refused").to_string();
+        assert!(error.contains("save it as UTF-8"), "{error}");
     }
 
     #[test]

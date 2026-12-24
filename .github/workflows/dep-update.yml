@@ -22,8 +22,8 @@ jobs:
       - name: Verify (fmt / clippy / test / build)
         run: |
           cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test --all
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
           cargo build --release
 
       - name: Commit updated lockfile

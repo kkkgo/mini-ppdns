@@ -7,12 +7,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use domain::base::Name;
+use tokio::sync::watch;
 
 use crate::dns::OwnedName;
+use crate::sync::{Mutex, RwLock};
 use crate::util::v6_is_private_special;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -160,8 +162,8 @@ fn hex_nibble(c: u8) -> Option<u8> {
 
 const DEFAULT_LEASE_FILES: &[&str] = &["/tmp/dhcp.leases", "/tmp/dnsmasq.leases"];
 const DEFAULT_HOSTS_FILES: &[&str] = &["/etc/hosts"];
-/// Interval of the background file-watch task (see `app`).
-pub const RELOAD_INTERVAL_SECS: u64 = 5;
+/// How often [`PtrResolver::watch`] looks at the files.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// Encode a presentation name into lower-cased uncompressed wire bytes, the
 /// form used as map keys (so a query's `qname_lower` matches directly). Lenient
@@ -228,28 +230,36 @@ struct FileSnapshot {
 }
 
 impl FileSnapshot {
-    /// Only NotFound confirms removal. Permission, metadata, read and UTF-8
-    /// errors retain the last readable contents and retry on the next tick.
-    fn failed(&mut self, error: std::io::Error) -> bool {
+    /// Only NotFound confirms removal. Any other error keeps the last readable
+    /// contents and is retried on the next tick, with one warning for as long
+    /// as it lasts.
+    fn failed(&mut self, path: &str, error: std::io::Error) -> bool {
         if error.kind() == std::io::ErrorKind::NotFound {
             self.mtime = None;
             self.retry = false;
-            self.text.take().is_some()
-        } else {
-            self.retry = true;
-            false
+            return self.text.take().is_some();
         }
+        if !self.retry {
+            let kept = if self.text.is_some() {
+                "; keeping what it last held"
+            } else {
+                ""
+            };
+            crate::log::warn(&format!("cannot read {path}: {error}{kept}"));
+        }
+        self.retry = true;
+        false
     }
 
     fn refresh(&mut self, path: &str, force: bool) -> bool {
         let mtime = match std::fs::metadata(path).and_then(|m| m.modified()) {
             Ok(mtime) => mtime,
-            Err(error) => return self.failed(error),
+            Err(error) => return self.failed(path, error),
         };
         if !force && !self.retry && self.mtime == Some(mtime) {
             return false;
         }
-        match std::fs::read_to_string(path) {
+        match read_text(path) {
             Ok(text) => {
                 self.mtime = Some(mtime);
                 self.retry = false;
@@ -259,9 +269,28 @@ impl FileSnapshot {
                 self.text = Some(text);
                 true
             }
-            Err(error) => self.failed(error),
+            Err(error) => self.failed(path, error),
         }
     }
+}
+
+/// The text of a hosts or lease file, whatever encoding it was saved in. The
+/// syntax is ASCII, so bytes that are not UTF-8 — most likely a comment typed
+/// in a legacy encoding — cost the words they are in and not the file.
+fn read_text(path: &str) -> std::io::Result<String> {
+    let text = String::from_utf8(std::fs::read(path)?)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    // Windows editors open a file with a BOM, right before the first address.
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    })
+}
+
+/// Whether a word of a lease or hosts line can be a host's name: `*` stands
+/// for none, and a replacement character for bytes that are not known.
+fn is_name(word: &str) -> bool {
+    word != "*" && !word.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// Refresh only changed or previously unreadable files. A failed retry alone
@@ -656,7 +685,7 @@ impl PtrResolver {
 
     /// Reverse lookup: PTR query wire name (lower-cased) → hostname.
     pub fn lookup(&self, qname_lower: &[u8]) -> Option<String> {
-        self.maps.read().unwrap().ptr.get(qname_lower).cloned()
+        self.maps.read().ptr.get(qname_lower).cloned()
     }
 
     /// Forward lookup: A/AAAA query wire name (lower-cased) → IPs. Runs on
@@ -676,16 +705,31 @@ impl PtrResolver {
         {
             return Ips::empty();
         }
-        match self.maps.read().unwrap().fwd.get(qname_lower) {
+        match self.maps.read().fwd.get(qname_lower) {
             Some(ips) => Ips::copied(ips),
             None => Ips::empty(),
         }
     }
 
-    /// Reload if any watched file changed. Runs blocking file IO — call it
-    /// from the background watcher task, never from the query path.
-    pub fn check_reload(&self) {
+    /// Reload if any watched file changed. Runs blocking file IO.
+    fn check_reload(&self) {
         self.reload(false);
+    }
+
+    /// Follow the changes to the files until `stopped`. Lookups themselves
+    /// never reload: they run inline in the UDP receive loops, where a
+    /// synchronous re-read of a large hosts file would stall intake.
+    pub async fn watch(self: Arc<Self>, mut stopped: watch::Receiver<bool>) {
+        let mut tick = tokio::time::interval(LOOK_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = stopped.wait_for(|stop| *stop) => return,
+                _ = tick.tick() => {}
+            }
+            let files = self.clone();
+            let _ = tokio::task::spawn_blocking(move || files.check_reload()).await;
+        }
     }
 
     /// The hosts files this resolver reads: the configured ones plus anything
@@ -703,7 +747,7 @@ impl PtrResolver {
     fn files_changed(&self) -> bool {
         let lease: Vec<&String> = self.lease_files.iter().collect();
         let hosts = self.hosts_group();
-        let state = self.reload_state.lock().unwrap();
+        let state = self.reload_state.lock();
         group_changed(&lease, &state.leases) || group_changed(&hosts, &state.hosts)
     }
 
@@ -713,7 +757,7 @@ impl PtrResolver {
     fn reload(&self, force: bool) {
         let lease: Vec<&String> = self.lease_files.iter().collect();
         let hosts = self.hosts_group();
-        let mut state = self.reload_state.lock().unwrap();
+        let mut state = self.reload_state.lock();
         let lease_changed = refresh_group(&lease, &mut state.leases, force) || force;
         let hosts_changed = refresh_group(&hosts, &mut state.hosts, force) || force;
         if !lease_changed && !hosts_changed {
@@ -763,7 +807,7 @@ impl PtrResolver {
         // inside the UDP receive loops, where a large table's deallocation
         // would stall intake.
         let old = {
-            let mut m = self.maps.write().unwrap();
+            let mut m = self.maps.write();
             let old_fwd = new_fwd.map(|f| std::mem::replace(&mut m.fwd, f));
             (std::mem::replace(&mut m.ptr, ptr), old_fwd)
         };
@@ -780,7 +824,7 @@ fn parse_lease(text: &str, ptr: &mut HashMap<Vec<u8>, String>) {
             continue;
         }
         let (ip, hostname) = (fields[2], fields[3]);
-        if hostname == "*" || hostname.is_empty() {
+        if !is_name(hostname) {
             continue;
         }
         let ptr_text = ip_to_ptr_name_str(ip);
@@ -807,18 +851,16 @@ fn parse_hosts(
         let Ok(ip) = fields[0].parse::<IpAddr>() else {
             continue;
         };
+        let mut names = fields[1..].iter().filter(|w| is_name(w)).peekable();
         // Reverse: first hostname is canonical.
         let ptr_text = ip_to_ptr_name_str(fields[0]);
-        if !ptr_text.is_empty() {
+        if let (Some(first), false) = (names.peek(), ptr_text.is_empty()) {
             if let Some(k) = name_to_wire(&ptr_text, true) {
-                ptr.insert(k, fields[1].to_string());
+                ptr.insert(k, first.to_string());
             }
         }
         // Forward: every alias maps to this IP.
-        for hostname in &fields[1..] {
-            if *hostname == "*" || hostname.is_empty() {
-                continue;
-            }
+        for hostname in names {
             if let Some(k) = name_to_wire(hostname, true) {
                 // The same address can be named twice (a repeated line, or one
                 // name listed in several hosts files); a duplicate RR in the
@@ -1449,6 +1491,33 @@ mod tests {
         let _ = std::fs::remove_file(&lease);
     }
 
+    #[tokio::test]
+    async fn a_changed_file_is_noticed_until_the_watch_ends() {
+        let dir = crate::conffile::tests::Dir::new();
+        let hosts = dir.file("hosts", "10.0.0.5 before.lan\n");
+        let files = vec![hosts.to_string_lossy().into_owned()];
+        let none = AutoDetect::none();
+        let r = PtrResolver::new(vec![], files, none, &HashMap::new()).unwrap();
+        let r = Arc::new(r);
+        std::fs::write(&hosts, "10.0.0.5 before.lan\n10.0.0.6 after.lan\n").unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let watching = tokio::spawn(r.clone().watch(stopped));
+        let wire = name_to_wire("after.lan", true).unwrap();
+        let known = || {
+            let found = r.lookup_ip(&wire, crate::util::hash(&wire));
+            !found.as_slice().is_empty()
+        };
+        for _ in 0..500 {
+            if known() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(known());
+        stop.send_replace(true);
+        watching.await.unwrap();
+    }
+
     #[test]
     fn file_backed_forward_reverse_static_and_reload() {
         let dir = std::env::temp_dir();
@@ -1541,14 +1610,14 @@ mod tests {
         std::fs::write(&good, "10.0.0.6 hidden-change.lan\n").unwrap();
         set_mtime(&good, original_mtime);
         let wire = name_to_wire("myhost.lan", true).unwrap();
-        let original_ips = r.maps.read().unwrap().fwd.get(&wire).unwrap().as_ptr();
+        let original_ips = r.maps.read().fwd.get(&wire).unwrap().as_ptr();
         for i in 0..5 {
             assert!(r.files_changed(), "poll {i} must retry the failed read");
             r.check_reload();
             assert_eq!(fwd("myhost.lan"), vec![ip("10.0.0.5")]);
             assert!(fwd("hidden-change.lan").is_empty());
             assert_eq!(
-                r.maps.read().unwrap().fwd.get(&wire).unwrap().as_ptr(),
+                r.maps.read().fwd.get(&wire).unwrap().as_ptr(),
                 original_ips,
                 "a failed retry must not rebuild the unchanged forward table"
             );
@@ -1602,7 +1671,6 @@ mod tests {
         assert!(
             r.reload_state
                 .lock()
-                .unwrap()
                 .hosts
                 .get("/etc/hosts")
                 .unwrap()
@@ -1637,11 +1705,30 @@ mod tests {
 
         fn write(&self, name: &str, contents: impl AsRef<[u8]>, stamp: u64) -> String {
             let path = self.0.join(name);
+            if path.is_dir() {
+                std::fs::remove_dir(&path).unwrap();
+            }
             std::fs::write(&path, contents).unwrap();
             set_mtime(
                 &path,
                 SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(stamp),
             );
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    impl ReloadFixture {
+        /// Put something in the file's place that is there but does not read,
+        /// whoever runs the test.
+        fn unreadable(&self, name: &str, stamp: u64) -> String {
+            let path = self.0.join(name);
+            let _ = std::fs::remove_file(&path);
+            std::fs::create_dir(&path).unwrap();
+            let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(stamp);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
             path.to_string_lossy().into_owned()
         }
     }
@@ -1663,12 +1750,49 @@ mod tests {
         r.lookup(&name_to_wire(&ip_to_ptr_name_str(addr), true).unwrap())
     }
 
+    /// Hosts lists are edited on Windows and commented in Chinese. One such
+    /// comment must not switch the whole list off.
+    #[test]
+    fn a_hosts_file_in_a_legacy_encoding_loses_only_the_words_it_garbles() {
+        let files = ReloadFixture::new();
+        let hosts = files.write(
+            "hosts",
+            [
+                &b"\xef\xbb\xbf10.0.0.1 first\r\n"[..],
+                b"# \xc4\xda\xcd\xf8\r\n10.0.0.5 nas # \xb1\xb8\xb7\xdd\r\n",
+                b"10.0.0.6 \xb4\xf2\xd3\xa1\xbb\xfa printer\n",
+            ]
+            .concat(),
+            10,
+        );
+        let leases = files.write(
+            "leases",
+            b"0 mac 10.0.0.7 \xca\xd6\xbb\xfa *\n0 mac 10.0.0.8 tv *\n",
+            10,
+        );
+        let r = PtrResolver::new(
+            vec![leases],
+            vec![hosts],
+            AutoDetect::none(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(lookup_forward(&r, "first"), [ip("10.0.0.1")]);
+        assert_eq!(lookup_forward(&r, "nas"), [ip("10.0.0.5")]);
+        assert_eq!(lookup_forward(&r, "printer"), [ip("10.0.0.6")]);
+        // A garbled name is no name, so the next one stands for the address.
+        assert_eq!(lookup_reverse(&r, "10.0.0.6").as_deref(), Some("printer"));
+        assert_eq!(lookup_reverse(&r, "10.0.0.7"), None);
+        assert_eq!(lookup_reverse(&r, "10.0.0.8").as_deref(), Some("tv"));
+        assert!(!r.files_changed(), "and it is not read again every tick");
+    }
+
     #[test]
     fn failed_hosts_reload_preserves_records_and_retries_same_mtime() {
         let files = ReloadFixture::new();
         let path = files.write("hosts", "10.0.0.1 original alias\n", 10);
         let r = PtrResolver::new(vec![], vec![path], AutoDetect::none(), &HashMap::new()).unwrap();
-        files.write("hosts", [0xff], 20);
+        files.unreadable("hosts", 20);
         r.check_reload();
         assert_eq!(lookup_forward(&r, "original"), [ip("10.0.0.1")]);
         assert_eq!(lookup_forward(&r, "alias"), [ip("10.0.0.1")]);
@@ -1689,7 +1813,7 @@ mod tests {
         let files = ReloadFixture::new();
         let path = files.write("leases", "0 mac 10.0.0.1 original *\n", 10);
         let r = PtrResolver::new(vec![path], vec![], AutoDetect::none(), &HashMap::new()).unwrap();
-        files.write("leases", [0xff], 20);
+        files.unreadable("leases", 20);
         r.check_reload();
         assert_eq!(lookup_reverse(&r, "10.0.0.1").as_deref(), Some("original"));
         assert!(r.files_changed());
@@ -1703,8 +1827,8 @@ mod tests {
     #[test]
     fn initial_failed_hosts_and_lease_reads_retry_without_mtime_changes() {
         let files = ReloadFixture::new();
-        let hosts = files.write("hosts", [0xff], 10);
-        let leases = files.write("leases", [0xff], 10);
+        let hosts = files.unreadable("hosts", 10);
+        let leases = files.unreadable("leases", 10);
         let r = PtrResolver::new(
             vec![leases],
             vec![hosts],
@@ -1747,7 +1871,7 @@ mod tests {
             &statics,
         )
         .unwrap();
-        files.write("second", [0xff], 20);
+        files.unreadable("second", 20);
         files.write(
             "first",
             "10.0.0.4 shared\n10.0.0.9 first-updated\n10.0.0.7 override\n",
@@ -1782,7 +1906,7 @@ mod tests {
             &HashMap::new(),
         )
         .unwrap();
-        files.write("second", [0xff], 20);
+        files.unreadable("second", 20);
         files.write(
             "first",
             "0 mac 10.0.0.1 first-updated *\n0 mac 10.0.0.3 new-lease *\n",
@@ -1819,11 +1943,11 @@ mod tests {
                     &HashMap::new(),
                 )
                 .unwrap();
-                files.write("source", [0xff], 20);
+                files.unreadable("source", 20);
                 r.check_reload();
                 assert_eq!(lookup_reverse(&r, "10.0.0.1").as_deref(), Some("original"));
                 if delete {
-                    std::fs::remove_file(&path).unwrap();
+                    std::fs::remove_dir(&path).unwrap();
                 } else {
                     files.write("source", "", 20);
                 }

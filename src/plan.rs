@@ -1,24 +1,21 @@
 // Copyright (c) 2026, https://blog.03k.org. All rights reserved.
 
 //! From a config file's text to something that can be run.
-//!
-//! The same path serves startup, a reload and a change the pplog server asks
-//! for, so whatever is refused at startup is refused, with the same words,
-//! before a running instance is touched.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::app::{Target, UpstreamSpec};
+use ppdns_core::conffile::Document;
+use ppdns_core::ini::items;
+use ppdns_core::program::{self, Plan};
+use ppdns_core::upstream::Do53;
+use ppdns_core::{sysinfo, util};
+
 use crate::cli::RawArgs;
-use crate::conffile::Document;
-use crate::config::{parse_ini, Config, RemoteConfig};
+use crate::config::{parse_ini, Config, LOCKED};
+use crate::discovery::{Target, UpstreamSpec};
 use crate::forcefall::{self, ForceFallMatcher};
 use crate::ifdns::{self, Selector};
-use crate::pplog::{parse_uuid, Peer};
-use crate::sysinfo;
-use crate::upstream::Upstream;
-use crate::util;
 
 /// What the process was started with. Every configuration it runs is the
 /// config file as it reads at the time, merged with the same command line.
@@ -27,18 +24,12 @@ pub struct Source {
     path: Option<PathBuf>,
 }
 
-/// A configuration that passed every check that does not need to run it.
-pub struct Plan {
+/// What the file and the command line add up to, once checked.
+pub struct Settings {
     pub cfg: Config,
-    pub listen: Vec<String>,
     pub matcher: ForceFallMatcher,
     pub dns: Vec<UpstreamSpec>,
     pub fall: Vec<UpstreamSpec>,
-    /// The pplog server, if there is one.
-    pub peer: Option<Arc<Peer>>,
-    /// Entries that were skipped or replaced by a default, for whoever wrote
-    /// them to see.
-    pub warnings: Vec<String>,
 }
 
 impl Source {
@@ -46,29 +37,26 @@ impl Source {
         let path = nonempty(raw.get_str("config")).map(PathBuf::from);
         Source { raw, path }
     }
+}
 
-    /// The config file, if there is one.
-    pub fn path(&self) -> Option<&Path> {
+impl program::Source for Source {
+    type Own = Settings;
+
+    const NAME: &'static str = "mini-ppdns";
+    const VERSION: &'static str = crate::VERSION;
+    const LOCKED: &'static [(&'static str, &'static str)] = &LOCKED;
+
+    fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
     /// The options given on the command line that shape the configuration.
-    /// They win over the file, or add to it, so editing the file may not have
-    /// the effect it seems to.
-    pub fn overrides(&self) -> Vec<&'static str> {
+    fn overrides(&self) -> Vec<&'static str> {
         let own = ["config", "d", "debug", "version"];
         self.raw.names().filter(|n| !own.contains(n)).collect()
     }
 
-    /// The config file as it is now; empty when there is none.
-    pub fn read(&self) -> Result<Document, String> {
-        match &self.path {
-            Some(path) => Document::read(path).map_err(|e| format!("Error reading config: {e}")),
-            None => Ok(Document::default()),
-        }
-    }
-
-    pub fn plan(&self, doc: &Document) -> Result<Plan, String> {
+    fn plan(&self, doc: &Document) -> Result<Plan<Settings>, String> {
         let mut warnings = Vec::new();
         let cfg = build_config(&self.raw, &doc.text, &mut warnings);
         let dns = upstream_specs(&cfg.dns, &mut warnings);
@@ -85,12 +73,16 @@ impl Source {
         }
         Ok(Plan {
             listen: resolve_listen(&cfg),
-            matcher: build_force_fall(&cfg)?,
-            dns,
-            fall,
-            peer: pplog_peer(&cfg, &mut warnings),
+            listen_all: !cfg.listen.is_empty(),
+            peer: cfg.pplog.peer(&mut warnings),
+            remote_config: cfg.pplog.remote_config,
             warnings,
-            cfg,
+            own: Settings {
+                matcher: build_force_fall(&cfg)?,
+                cfg,
+                dns,
+                fall,
+            },
         })
     }
 }
@@ -133,33 +125,29 @@ fn build_config(raw: &RawArgs, file: &str, warnings: &mut Vec<String>) -> Config
         cfg.force_fall.extend(split_csv_raw(v));
     }
     if let Some(v) = nonempty(raw.get_str("lease_file")) {
-        cfg.lease_file.extend(split_csv_trim(v));
+        cfg.lease_file.extend(items(v).map(String::from));
     }
     if let Some(v) = nonempty(raw.get_str("hosts_file")) {
-        cfg.hosts_file.extend(split_csv_trim(v));
+        cfg.hosts_file.extend(items(v).map(String::from));
     }
 
     // pplog: CLI overrides config when provided.
     if let Some(v) = nonempty(raw.get_str("pplog_server")) {
-        cfg.pplog_server = v.to_string();
+        cfg.pplog.server = v.to_string();
     }
     if let Some(v) = nonempty(raw.get_str("pplog_uuid")) {
-        cfg.pplog_uuid = v.to_string();
+        cfg.pplog.uuid = v.to_string();
     }
     if let Some(n) = raw.get_int("pplog_level") {
         if n > 0 {
-            cfg.pplog_level = n;
+            cfg.pplog.level = n;
         }
     }
 
     // trust_rcode: CLI (when non-empty) clears and replaces the config value.
     if let Some(v) = nonempty(raw.get_str("trust_rcode")) {
         cfg.trust_rcode.clear();
-        for s in v.split(',') {
-            let s = s.trim();
-            if s.is_empty() {
-                continue;
-            }
+        for s in items(v) {
             match s.parse::<i32>() {
                 Ok(n) => cfg.trust_rcode.push(n),
                 Err(_) => warnings.push(format!("invalid trust_rcode value, skipping: {s}")),
@@ -244,7 +232,7 @@ fn parse_spec(entry: &str) -> Result<UpstreamSpec, String> {
         Some(sel) => Target::Iface(sel?),
         None => {
             let url = util::format_upstream_addr(target);
-            Upstream::parse(&url)?;
+            Do53::parse(&url)?;
             Target::Addr(url)
         }
     };
@@ -257,28 +245,6 @@ fn check_out(out: &str) -> Result<(), String> {
         return Err(format!("Error: out={out:?} is not a valid interface name"));
     }
     Ok(())
-}
-
-/// The pplog server `[pplog]` names. Whatever is wrong with that section only
-/// costs what it was to provide, never the DNS service.
-fn pplog_peer(cfg: &Config, warnings: &mut Vec<String>) -> Option<Arc<Peer>> {
-    if cfg.pplog_level != 0 && !(1..=5).contains(&cfg.pplog_level) {
-        let level = cfg.pplog_level;
-        warnings.push(format!(
-            "pplog: level must be 1-5, got {level}; nothing is reported"
-        ));
-    }
-    let uuid = parse_uuid(&cfg.pplog_uuid);
-    if uuid.is_none() && !cfg.pplog_uuid.is_empty() {
-        warnings.push("pplog: invalid UUID; pplog is off".to_string());
-    }
-    let peer = uuid
-        .filter(|_| !cfg.pplog_server.is_empty())
-        .map(|uuid| Arc::new(Peer::new(&cfg.pplog_server, uuid)));
-    if peer.is_none() && cfg.remote_config != RemoteConfig::No {
-        warnings.push("pplog: remote_config needs a uuid and a server; it is off".to_string());
-    }
-    peer
 }
 
 fn resolve_listen(cfg: &Config) -> Vec<String> {
@@ -303,11 +269,12 @@ fn build_force_fall(cfg: &Config) -> Result<ForceFallMatcher, String> {
     for s in &cfg.force_fall {
         let entry = forcefall::parse_force_fall_entry(s)
             .map_err(|e| format!("invalid force_fall entry {s:?}: {e}"))?;
-        if entry.negated {
-            negate.extend(entry.prefixes);
+        let list = if entry.negated {
+            &mut negate
         } else {
-            include.extend(entry.prefixes);
-        }
+            &mut include
+        };
+        list.extend(entry.clients);
     }
     Ok(ForceFallMatcher::new(&include, &negate))
 }
@@ -321,18 +288,10 @@ fn split_csv_raw(v: &str) -> Vec<String> {
     v.split(',').map(|s| s.to_string()).collect()
 }
 
-/// Split on commas, trimming and dropping empties (lease_file/hosts_file).
-fn split_csv_trim(v: &str) -> Vec<String> {
-    v.split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use program::Source as _;
 
     fn source(args: &[&str]) -> Source {
         Source::new(crate::cli::parse(args.iter().map(|s| s.to_string())).unwrap())
@@ -461,7 +420,7 @@ mod tests {
         let plan = |file: &str| source(&[]).plan(&Document::new(file.to_string()));
         let ok = plan("[dns]\n10.0.0.8\nbogus\n[fall]\n10.0.0.9\n[adv]\nnope=1\n")
             .unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!((ok.dns.len(), ok.fall.len()), (1, 1));
+        assert_eq!((ok.own.dns.len(), ok.own.fall.len()), (1, 1));
         assert_eq!(ok.warnings.len(), 2, "{:?}", ok.warnings);
         for bad in [
             "[dns]\nbogus\n",

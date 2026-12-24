@@ -1,14 +1,12 @@
 // Copyright (c) 2026, https://blog.03k.org. All rights reserved.
 
-//! Configuration model + INI parser.
+//! What the config file can say.
 //!
-//! The parser is hand-rolled (not a generic INI crate) to match the original
-//! exactly: repeated lines accumulate, `[hook]` values are quote-trimmed,
-//! inline `#` comments are stripped in `[hosts]`, a leading UTF-8 BOM is
-//! dropped, and section names strip exactly one bracket per side.
+//! Repeated lines accumulate in a section that lists something, and in the
+//! others the last one counts. A `[hook]` value may be quoted.
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+use ppdns_core::ini::{entries, is_yes, items, key_value, unquoted};
+use ppdns_core::settings::{Hosts, Pplog};
 
 /// Fully-resolved configuration (after CLI + file merge). The `*_set` flags
 /// track whether a tri-state boolean was explicitly present in the file so the
@@ -33,18 +31,8 @@ pub struct Config {
     pub block_svcb: bool,
     pub block_svcb_set: bool,
 
-    pub pplog_uuid: String,
-    pub pplog_server: String,
-    pub pplog_level: i64,
-    pub pplog_heart_beat: i64,
-    /// What the pplog server may do to the config file.
-    pub remote_config: RemoteConfig,
-
-    pub hosts: HashMap<String, Vec<IpAddr>>,
-    /// The name a `[hosts]` address answers reverse lookups with: the first
-    /// name on its line, as in a hosts file, and the latest line naming the
-    /// address wins, as it does across a hosts file's lines.
-    pub hosts_ptr: HashMap<IpAddr, String>,
+    pub pplog: Pplog,
+    pub hosts: Hosts,
     pub hook: Option<HookConfig>,
 }
 
@@ -66,28 +54,17 @@ impl Default for Config {
             boguspriv_set: false,
             block_svcb: true,
             block_svcb_set: false,
-            pplog_uuid: String::new(),
-            pplog_server: String::new(),
-            pplog_level: 0,
-            pplog_heart_beat: 0,
-            remote_config: RemoteConfig::No,
-            hosts: HashMap::new(),
-            hosts_ptr: HashMap::new(),
+            pplog: Pplog::default(),
+            hosts: Hosts::default(),
             hook: None,
         }
     }
 }
 
-/// What the pplog server may do to the config file, least first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RemoteConfig {
-    /// Nothing: no control channel is opened.
-    No,
-    /// Read the file, and change all of it but the settings in [`LOCKED`].
-    Yes,
-    /// Change anything, `[hook]` commands included.
-    Full,
-}
+/// Settings that are only changed on the device unless `remote_config=full`,
+/// as section and key: those that run a command or name a file for this process
+/// to open.
+pub const LOCKED: [(&str, &str); 3] = [("hook", ""), ("adv", "lease_file"), ("adv", "hosts_file")];
 
 #[derive(Debug, Clone)]
 pub struct HookConfig {
@@ -118,69 +95,6 @@ impl Default for HookConfig {
     }
 }
 
-/// The name a config line opens a section with, if it is a section header.
-/// Strips exactly one bracket per side.
-pub fn section_name(line: &str) -> Option<&str> {
-    line.trim().strip_prefix('[')?.strip_suffix(']')
-}
-
-/// Every line of INI text that says something, trimmed, with the section it is
-/// in. Whatever reads a config file does so through this, and so agrees on
-/// what is in which section.
-fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    // Drop a leading UTF-8 BOM if present (Windows editors add it).
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut section = "";
-    text.lines().filter_map(move |line| {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            return None;
-        }
-        if let Some(name) = section_name(line) {
-            section = name;
-            return None;
-        }
-        Some((section, line))
-    })
-}
-
-/// Settings that [`RemoteConfig::Yes`] keeps in local hands, as section and
-/// key, no key meaning the whole section: whatever runs a command, names a
-/// file for this process to open, or decides who is in control.
-const LOCKED: [(&str, &str); 6] = [
-    ("hook", ""),
-    ("adv", "lease_file"),
-    ("adv", "hosts_file"),
-    ("pplog", "uuid"),
-    ("pplog", "server"),
-    ("pplog", "remote_config"),
-];
-
-/// The first of the [`LOCKED`] settings that is not written the same way in
-/// two versions of the config file.
-///
-/// This compares every line that sets one, not what they add up to: a line
-/// that a later one overrides has no effect now, but would come into force the
-/// day somebody on the device removes the later one.
-pub fn locked_change(old: &str, new: &str) -> Option<String> {
-    let lines = |text| {
-        let mut set: [Vec<(&str, &str)>; LOCKED.len()] = Default::default();
-        for (section, line) in entries(text) {
-            let Some((k, v)) = split_kv(line) else {
-                continue;
-            };
-            let is = |l: &(&str, &str)| l.0 == section && (l.1.is_empty() || l.1 == k);
-            if let Some(i) = LOCKED.iter().position(is) {
-                set[i].push((k, v));
-            }
-        }
-        set
-    };
-    let changed = std::iter::zip(lines(old), lines(new)).position(|(old, new)| old != new)?;
-    let (section, key) = LOCKED[changed];
-    Some(format!("[{section}] {key}").trim_end().to_string())
-}
-
 /// Parse INI text into `cfg`, appending collection entries and overwriting
 /// scalar keys. Non-fatal issues are pushed onto `warnings`.
 pub fn parse_ini(text: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
@@ -191,25 +105,18 @@ pub fn parse_ini(text: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
             "listen" => cfg.listen.push(line.to_string()),
             "force_fall" => cfg.force_fall.push(line.to_string()),
             "adv" => parse_adv(line, cfg, warnings),
-            "hosts" => parse_hosts(line, cfg, warnings),
-            "pplog" => parse_pplog(line, cfg, warnings),
+            "hosts" => cfg.hosts.parse(line, warnings),
+            "pplog" => cfg.pplog.parse(line, warnings),
             "hook" => parse_hook(line, cfg, warnings),
             other => warnings.push(format!("unknown config section, ignored: {other}")),
         }
     }
 }
 
-fn split_kv(line: &str) -> Option<(&str, &str)> {
-    line.split_once('=').map(|(k, v)| (k.trim(), v.trim()))
-}
-
-fn parse_bool_word(v: &str) -> bool {
-    let lv = v.to_ascii_lowercase();
-    lv == "1" || lv == "yes" || lv == "true"
-}
-
 fn parse_adv(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
-    let Some((k, v)) = split_kv(line) else { return };
+    let Some((k, v)) = key_value(line) else {
+        return;
+    };
     match k {
         "qtime" => match v.parse::<i64>() {
             Ok(n) => cfg.qtime = n,
@@ -219,11 +126,7 @@ fn parse_adv(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
         "lite" => cfg.lite = v.to_string(),
         "trust_rcode" => {
             cfg.trust_rcode.clear();
-            for s in v.split(',') {
-                let s = s.trim();
-                if s.is_empty() {
-                    continue;
-                }
+            for s in items(v) {
                 match s.parse::<i32>() {
                     Ok(n) => cfg.trust_rcode.push(n),
                     Err(_) => warnings.push(format!("invalid trust_rcode value, skipping: {s}")),
@@ -231,101 +134,25 @@ fn parse_adv(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
             }
         }
         "boguspriv" => {
-            cfg.boguspriv = parse_bool_word(v);
+            cfg.boguspriv = is_yes(v);
             cfg.boguspriv_set = true;
         }
         "block_svcb" => {
-            cfg.block_svcb = parse_bool_word(v);
+            cfg.block_svcb = is_yes(v);
             cfg.block_svcb_set = true;
         }
         "out" => cfg.out = v.to_string(),
-        "lease_file" => append_csv(&mut cfg.lease_file, v),
-        "hosts_file" => append_csv(&mut cfg.hosts_file, v),
+        "lease_file" => cfg.lease_file.extend(items(v).map(String::from)),
+        "hosts_file" => cfg.hosts_file.extend(items(v).map(String::from)),
         _ => warnings.push(format!("unknown config key in [adv], ignored: {k}")),
     }
 }
 
-fn append_csv(dst: &mut Vec<String>, v: &str) {
-    for item in v.split(',') {
-        let item = item.trim();
-        if !item.is_empty() {
-            dst.push(item.to_string());
-        }
-    }
-}
-
-fn parse_hosts(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
-    // Strip inline comment before tokenizing.
-    let hosts_line = match line.split_once('#') {
-        Some((head, _)) => head,
-        None => line,
-    };
-    let fields: Vec<&str> = hosts_line.split_whitespace().collect();
-    if fields.len() < 2 {
-        return;
-    }
-    let ip: IpAddr = match fields[0].parse() {
-        Ok(ip) => ip,
-        Err(_) => {
-            warnings.push(format!("invalid hosts IP, skipping: {line}"));
-            return;
-        }
-    };
-    let mut canonical = true;
-    for domain in &fields[1..] {
-        if *domain == "*" || domain.is_empty() {
-            continue;
-        }
-        let base = domain
-            .strip_suffix('.')
-            .unwrap_or(domain)
-            .to_ascii_lowercase();
-        let key = format!("{base}.");
-        if std::mem::take(&mut canonical) {
-            cfg.hosts_ptr.insert(ip, key.clone());
-        }
-        // Same reason as the hosts-file loader: no duplicate RRs.
-        let ips = cfg.hosts.entry(key).or_default();
-        if !ips.contains(&ip) {
-            ips.push(ip);
-        }
-    }
-}
-
-fn parse_pplog(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
-    let Some((k, v)) = split_kv(line) else { return };
-    match k {
-        "uuid" => cfg.pplog_uuid = v.to_string(),
-        "server" => cfg.pplog_server = v.to_string(),
-        "level" => match v.parse::<i64>() {
-            Ok(n) => cfg.pplog_level = n,
-            Err(_) => warnings.push(format!("invalid pplog level value, using default: {v}")),
-        },
-        "heart_beat" => match v.parse::<i64>() {
-            Ok(n) if n >= 0 => cfg.pplog_heart_beat = n,
-            _ => warnings.push(format!("invalid pplog heart_beat value, ignoring: {v}")),
-        },
-        "remote_config" => {
-            cfg.remote_config = match v.to_ascii_lowercase().as_str() {
-                "full" => RemoteConfig::Full,
-                "no" | "0" | "false" => RemoteConfig::No,
-                word if parse_bool_word(word) => RemoteConfig::Yes,
-                _ => {
-                    warnings.push(format!("invalid pplog remote_config value, using no: {v}"));
-                    RemoteConfig::No
-                }
-            }
-        }
-        _ => warnings.push(format!("unknown config key in [pplog], ignored: {k}")),
-    }
-}
-
 fn parse_hook(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
-    let Some((k, raw)) = split_kv(line) else {
+    let Some((k, raw)) = key_value(line) else {
         return;
     };
-    // Trim surrounding double quotes.
-    let v = raw.trim_matches('"');
+    let v = unquoted(raw);
     let hook = cfg.hook.get_or_insert_with(HookConfig::default);
     match k {
         "exec" => hook.exec = v.to_string(),
@@ -358,45 +185,6 @@ fn parse_hook(line: &str, cfg: &mut Config, warnings: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A `[hosts]` line's first name is the one its address answers reverse
-    /// lookups with, like a hosts file's; a later line for the same address
-    /// takes over, also like a hosts file's.
-    #[test]
-    fn a_hosts_line_records_its_first_name_as_the_reverse_name() {
-        let (cfg, _) = parse_str(
-            "[hosts]\n10.0.0.5 NAS.lan files.lan\n10.0.0.6 * Printer.lan. scan.lan\n\
-             10.0.0.7 old.lan\n10.0.0.7 new.lan\n",
-        );
-        let ptr = |a: &str| cfg.hosts_ptr.get(&a.parse::<IpAddr>().unwrap()).cloned();
-        assert_eq!(ptr("10.0.0.5").as_deref(), Some("nas.lan."));
-        assert_eq!(
-            ptr("10.0.0.6").as_deref(),
-            Some("printer.lan."),
-            "`*` is not a name"
-        );
-        assert_eq!(ptr("10.0.0.7").as_deref(), Some("new.lan."));
-        assert!(
-            cfg.hosts.contains_key("old.lan."),
-            "the forward entry stays"
-        );
-    }
-
-    #[test]
-    fn a_hosts_entry_repeated_in_the_config_is_kept_once() {
-        let (cfg, _) =
-            parse_str("[hosts]\n10.0.0.5 dup.lan\n10.0.0.5 dup.lan alias.lan\n10.0.0.6 dup.lan\n");
-        let ips = cfg.hosts.get("dup.lan.").expect("entry");
-        assert_eq!(
-            ips,
-            &vec![
-                "10.0.0.5".parse::<IpAddr>().unwrap(),
-                "10.0.0.6".parse().unwrap()
-            ],
-            "a repeated line must not become a repeated record"
-        );
-        assert_eq!(cfg.hosts.get("alias.lan.").map(Vec::len), Some(1));
-    }
 
     fn parse_str(contents: &str) -> (Config, Vec<String>) {
         let mut cfg = Config::default();
@@ -432,13 +220,14 @@ mod tests {
         assert_eq!(cfg.out, "pppoe-wan");
 
         // hosts: inline comment stripped; both aliases mapped, lower-cased + fqdn.
-        assert_eq!(cfg.hosts.get("example.com.").map(|v| v.len()), Some(1),);
-        assert!(cfg.hosts.contains_key("alias.example.com."));
+        let addresses = &cfg.hosts.addresses;
+        assert_eq!(addresses.get("example.com.").map(|v| v.len()), Some(1));
+        assert!(addresses.contains_key("alias.example.com."));
 
-        assert_eq!(cfg.pplog_uuid, "abc");
-        assert_eq!(cfg.pplog_server, "192.168.1.100:9999");
-        assert_eq!(cfg.pplog_level, 3);
-        assert_eq!(cfg.pplog_heart_beat, 60);
+        assert_eq!(cfg.pplog.uuid, "abc");
+        assert_eq!(cfg.pplog.server, "192.168.1.100:9999");
+        assert_eq!(cfg.pplog.level, 3);
+        assert_eq!(cfg.pplog.heart_beat, 60);
 
         let hook = cfg.hook.expect("hook present");
         assert_eq!(hook.exec, "curl -s http://x/"); // quotes trimmed
@@ -449,6 +238,24 @@ mod tests {
         assert_eq!(hook.retry_time, 5); // default preserved
 
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    }
+
+    /// A command is run by a shell, so a quote it loses is a syntax error, and
+    /// a check that cannot run looks like a dead main DNS.
+    #[test]
+    fn only_the_quotes_around_a_whole_hook_value_are_dropped() {
+        for (written, meant) in [
+            (r#"test "a b" = "a b""#, r#"test "a b" = "a b""#),
+            (r#""test "a b" = "a b"""#, r#"test "a b" = "a b""#),
+            (r#""nslookup example.com""#, "nslookup example.com"),
+            (r#"sh -c "exit 0""#, r#"sh -c "exit 0""#),
+            (r#""/opt/my check" -q"#, r#""/opt/my check" -q"#),
+            (r#"""#, r#"""#),
+            (r#""""#, ""),
+        ] {
+            let (cfg, _) = parse_str(&format!("[hook]\nexec={written}\n"));
+            assert_eq!(cfg.hook.unwrap().exec, meant, "written as {written}");
+        }
     }
 
     #[test]
@@ -473,85 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn remote_config_is_off_unless_it_says_otherwise() {
-        let mode = |v: &str| {
-            let (cfg, warnings) = parse_str(&format!("[pplog]\nremote_config={v}\n"));
-            (cfg.remote_config, warnings.len())
-        };
-        assert_eq!(parse_str("[pplog]\n").0.remote_config, RemoteConfig::No);
-        for v in ["yes", "Yes", "1", "true"] {
-            assert_eq!(mode(v), (RemoteConfig::Yes, 0), "{v}");
-        }
-        for v in ["no", "0", "false", "NO"] {
-            assert_eq!(mode(v), (RemoteConfig::No, 0), "{v}");
-        }
-        assert_eq!(mode("full"), (RemoteConfig::Full, 0));
-        for v in ["", "y", "all", "yes please"] {
-            assert_eq!(mode(v), (RemoteConfig::No, 1), "{v:?} must not open it");
-        }
-        assert!(RemoteConfig::No < RemoteConfig::Yes && RemoteConfig::Yes < RemoteConfig::Full);
-    }
-
-    #[test]
-    fn a_locked_setting_is_noticed_wherever_it_is_written() {
-        const BASE: &str = "[dns]\n10.0.0.8\n[adv]\nqtime=250\nlease_file=/a\n\
-            [pplog]\nuuid=u\nserver=s:1\nremote_config=yes\n[hosts]\n1.2.3.4 a.lan\n\
-            [hook]\nexec=true\n";
-        let change = |from: &str, to: &str| {
-            let text = BASE.replace(from, to);
-            assert_ne!(text, BASE, "{from:?} is not there to be replaced");
-            locked_change(BASE, &text)
-        };
-        assert_eq!(locked_change(BASE, BASE), None);
-
-        for (from, to) in [
-            ("10.0.0.8", "10.0.0.9\ndns://%"),
-            ("qtime=250", "qtime=300\nout=eth0\naaaa=yes"),
-            ("server=s:1", "server=s:1\nlevel=4\nheart_beat=30"),
-            ("1.2.3.4 a.lan", "# none"),
-            ("exec=true", "# a comment\n\n  exec = true"),
-            ("[dns]\n", "\u{feff}[dns]\r\n"),
-            // Not a setting there, only a line that makes no sense.
-            ("10.0.0.8", "10.0.0.8\nlease_file=/b"),
-        ] {
-            assert_eq!(change(from, to), None, "{to:?}");
-        }
-
+    fn what_runs_or_opens_something_is_locked() {
+        const BASE: &str = "[adv]\nqtime=250\nlease_file=/a\n[hook]\nexec=true\n";
+        let change = |from, to| ppdns_core::ini::changed(&LOCKED, BASE, &BASE.replace(from, to));
+        assert_eq!(change("qtime=250", "qtime=300\nout=eth0"), None);
         for (from, to, what) in [
             ("exec=true", "exec=reboot", "[hook]"),
-            ("exec=true", "exec=true # reboot", "[hook]"),
-            ("exec=true", "exec=true\nswitch_main_exec=reboot", "[hook]"),
-            ("[hook]\nexec=true\n", "", "[hook]"),
-            (
-                "10.0.0.8",
-                "10.0.0.8\n[hook]\nretry_time=1\n[dns]",
-                "[hook]",
-            ),
-            // Without effect as long as the later line is there.
-            (
-                "1.2.3.4 a.lan",
-                "1.2.3.4 a.lan\n[hook]\nexec=x\n[hosts]",
-                "[hook]",
-            ),
-            ("server=s:1", "server=evil:1\nserver=s:1", "[pplog] server"),
-            (
-                "lease_file=/a",
-                "lease_file=/a\nlease_file=/dev/zero",
-                "[adv] lease_file",
-            ),
+            ("exec=true", "exec=true\nretry_time=1", "[hook]"),
+            ("lease_file=/a", "lease_file=/b", "[adv] lease_file"),
             ("qtime=250", "hosts_file=/etc/shadow", "[adv] hosts_file"),
-            ("uuid=u", "uuid=v", "[pplog] uuid"),
-            ("server=s:1", "server=evil:1", "[pplog] server"),
-            (
-                "remote_config=yes",
-                "remote_config=full",
-                "[pplog] remote_config",
-            ),
-            (
-                "1.2.3.4 a.lan",
-                "[pplog]\nremote_config=no",
-                "[pplog] remote_config",
-            ),
         ] {
             assert_eq!(change(from, to).as_deref(), Some(what), "{to:?}");
         }

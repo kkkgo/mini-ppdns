@@ -11,7 +11,7 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, RawFd};
 use std::sync::{Mutex, OnceLock};
 
 /// Environment variable carrying the write end's descriptor number to the
@@ -37,10 +37,20 @@ pub fn adopt_from_env() {
         return;
     }
     // SAFETY: the parent passed this descriptor number for exactly this
-    // purpose and does not use it again in the child; the `File` owns it from
-    // here on and closes it on drop.
-    let file = unsafe { File::from_raw_fd(fd) };
+    // purpose and does not use it again in the child.
+    let file = unsafe { own(fd) };
     let _ = PIPE.set(Mutex::new(Some(file)));
+}
+
+/// Take `fd` over, and keep it from everything this process will spawn. It
+/// crossed one exec to get here, so it is inheritable, and the parent reads to
+/// EOF: a hook command holding a copy would keep it waiting.
+///
+/// # Safety
+/// `fd` must be a descriptor nothing else in this process owns.
+unsafe fn own(fd: RawFd) -> File {
+    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    File::from_raw_fd(fd)
 }
 
 /// Report that the process is serving.
@@ -65,5 +75,25 @@ fn report(bytes: &[u8]) {
     if let Some(mut file) = slot.take() {
         let _ = file.write_all(bytes);
         let _ = file.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// A hook command may outlive startup, so it must not hold the pipe open.
+    #[test]
+    fn the_pipe_is_not_handed_on_to_spawned_commands() {
+        let mut ends = [0; 2];
+        // SAFETY: `pipe` fills in two fresh descriptors, and each gets one
+        // owner here.
+        let flags = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            let (_read, write) = (File::from_raw_fd(ends[0]), own(ends[1]));
+            libc::fcntl(write.as_raw_fd(), libc::F_GETFD)
+        };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "commands would inherit it");
     }
 }

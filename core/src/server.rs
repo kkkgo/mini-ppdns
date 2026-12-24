@@ -3,14 +3,15 @@
 //! Tokio UDP/TCP front-ends.
 //!
 //! Each listen address runs a UDP receive loop and a TCP accept loop. Handling
-//! is bounded by a per-protocol semaphore (UDP and TCP have separate pools so
-//! neither can starve the other) and stops cleanly when the shutdown watch
-//! flips. UDP sheds load by *dropping* excess datagrams (never stalling
+//! is bounded by the [`Intake`] they share and stops cleanly when the shutdown
+//! watch flips. UDP sheds load by *dropping* excess datagrams (never stalling
 //! intake); TCP back-pressures only the offending connection.
 //!
 //! Sockets are borrowed, not owned: when another configuration takes over, its
 //! loops are already receiving on the same ones when these stop.
 
+use std::net::IpAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Semaphore};
 
-use crate::handler::{FastOutcome, Handler};
+use crate::cache::{Cache, Store};
+use crate::counter::Counter;
+use crate::handler::{FastOutcome, Handler, PendingQuery};
+use crate::route::Origin;
 use crate::util::unmap_ip;
 
 const UDP_RECV_BUF: usize = 4096;
@@ -30,7 +34,7 @@ const UDP_REPLY_BUF_RETAIN: usize = 4 * UDP_RECV_BUF;
 const TCP_IDLE: Duration = Duration::from_secs(3);
 /// Cap on an accepted TCP query. Real queries are a few hundred bytes even
 /// with EDNS + TSIG; honoring the full 64 KiB a length prefix can claim would
-/// let a connection flood pin MAX_TCP_CONNS × 64 KiB (~128 MiB) of buffers.
+/// let a connection flood pin `Limits::tcp_conns` × 64 KiB of buffers.
 const TCP_MAX_QUERY: usize = 4096;
 /// Queries from one connection that may be in flight at once.
 const TCP_PIPELINE: usize = 16;
@@ -39,7 +43,7 @@ const TCP_PIPELINE: usize = 16;
 /// still goes out whole.
 const TCP_WRITE_BATCH: usize = 16 * 1024;
 /// A connection's frame buffer grown past this by a large answer is not kept
-/// for the rest of the connection: up to `MAX_TCP_CONNS` writers hold one.
+/// for the rest of the connection: up to `Limits::tcp_conns` writers hold one.
 const TCP_FRAME_RETAIN: usize = 4096;
 /// How long the accept loop pauses after an accept failed for want of a
 /// resource. Such a failure leaves the connection queued and the listener
@@ -48,6 +52,71 @@ const TCP_FRAME_RETAIN: usize = 4096;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 type Shutdown = watch::Receiver<bool>;
+
+/// How much may be under way at once. The limits are per protocol so that a
+/// flood of TCP connections cannot starve UDP queries, nor the other way
+/// round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// UDP queries waiting for an upstream. Further ones are dropped.
+    pub udp: usize,
+    /// The same over TCP, where further ones wait on their connections.
+    pub tcp: usize,
+    /// TCP connections, whether or not there is a query on them. Further ones
+    /// are closed as they come in, which bounds the tasks and the memory a
+    /// flood of them can pin.
+    pub tcp_conns: usize,
+}
+
+/// What the front ends of one configuration share: who answers, and the room
+/// there is for queries under way.
+pub struct Intake<C = Cache> {
+    handler: Arc<Handler<C>>,
+    limits: Limits,
+    udp: Arc<Semaphore>,
+    tcp: Arc<Semaphore>,
+    tcp_conns: Arc<Semaphore>,
+    /// UDP queries dropped, and TCP connections closed, for want of room.
+    pub dropped: Counter,
+    pub turned_away: Counter,
+}
+
+impl<C: Store> Intake<C> {
+    pub fn new(handler: Arc<Handler<C>>, limits: Limits) -> Arc<Intake<C>> {
+        Arc::new(Intake {
+            handler,
+            limits,
+            udp: Arc::new(Semaphore::new(limits.udp)),
+            tcp: Arc::new(Semaphore::new(limits.tcp)),
+            tcp_conns: Arc::new(Semaphore::new(limits.tcp_conns)),
+            dropped: Counter::default(),
+            turned_away: Counter::default(),
+        })
+    }
+
+    /// Wait until no query is under way. Only comes to an end once the front
+    /// ends have stopped taking in new ones.
+    pub async fn drained(&self) {
+        // Having every permit of a pool means that no handler holds one.
+        let _ = self.udp.acquire_many(self.limits.udp as u32).await;
+        let _ = self.tcp.acquire_many(self.limits.tcp as u32).await;
+    }
+
+    /// Work off `query`, which nobody is waiting for, unless there is no `room`
+    /// for it among those that somebody is waiting for.
+    fn refresh(&self, query: Option<Box<PendingQuery<C>>>, client: IpAddr, room: &Arc<Semaphore>) {
+        let Some(query) = query else {
+            return;
+        };
+        if let Ok(permit) = room.clone().try_acquire_owned() {
+            let handler = self.handler.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                handler.process_slow(query, client).await;
+            });
+        }
+    }
+}
 
 /// Whether an accept error is the process running out of descriptors or
 /// memory, rather than one connection going wrong (`ECONNABORTED` and friends,
@@ -59,6 +128,14 @@ fn accept_exhausted(e: &std::io::Error) -> bool {
     )
 }
 
+/// The outcome of `work`, which is about one query and touches nothing of the
+/// loop it runs in but the reply buffer. If it panics, and the program is one
+/// that outlives a panic, the query gets no answer: ending the loop instead
+/// would leave a process that is up and deaf.
+fn contained<C>(work: impl FnOnce() -> FastOutcome<C>) -> FastOutcome<C> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or(FastOutcome::Drop)
+}
+
 fn is_shutdown(rx: &Shutdown) -> bool {
     *rx.borrow()
 }
@@ -66,10 +143,11 @@ fn is_shutdown(rx: &Shutdown) -> bool {
 /// UDP receive loop: no-IO queries (static rewrite / cache hit) are answered
 /// inline — profiling showed per-datagram `tokio::spawn` dominating CPU on the
 /// hot path — and only queries needing upstream IO spawn a handler task.
-pub async fn serve_udp(
+/// `listener` is the place of the address (see [`Origin`]).
+pub async fn serve_udp<C: Store>(
     sock: Arc<UdpSocket>,
-    handler: Arc<Handler>,
-    sem: Arc<Semaphore>,
+    listener: usize,
+    intake: Arc<Intake<C>>,
     mut shutdown: Shutdown,
 ) {
     let mut buf = vec![0u8; UDP_RECV_BUF];
@@ -85,15 +163,20 @@ pub async fn serve_udp(
                     Err(_) => continue,
                 };
                 let client = unmap_ip(peer.ip());
+                let from = Origin { client, listener };
                 // Synchronous, bounded (~µs) fast path: parse + static rewrite +
                 // cache lookup. Running it inline avoids the per-task spawn and
                 // wakeup cost, and keeps cache hits served even while the permit
                 // pool is drained by a stalled upstream.
-                match handler.process_fast(&buf[..n], client, true, &mut reply) {
-                    FastOutcome::Reply => {
+                match contained(|| {
+                    let query = &buf[..n];
+                    intake.handler.process_fast(query, from, true, &mut reply)
+                }) {
+                    FastOutcome::Reply(refresh) => {
                         // try_send_to never blocks intake; a full socket send
                         // buffer (rare for UDP) drops the reply — client retries.
                         let _ = sock.try_send_to(&reply, peer);
+                        intake.refresh(refresh, client, &intake.udp);
                         if reply.capacity() > UDP_REPLY_BUF_RETAIN {
                             reply = Vec::with_capacity(usize::from(crate::dns::MAX_UDP_RESPONSE));
                         }
@@ -105,14 +188,16 @@ pub async fn serve_udp(
                         // This keeps intake responsive under overload (no global
                         // 2.5s stall while a slow upstream holds permits) and
                         // leans on client retry.
-                        let Ok(permit) = sem.clone().try_acquire_owned() else { continue };
-                        let handler = handler.clone();
+                        let Ok(permit) = intake.udp.clone().try_acquire_owned() else {
+                            intake.dropped.add_one();
+                            continue;
+                        };
+                        let handler = intake.handler.clone();
                         let sock = sock.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Some(resp) = handler.process_slow(p, client).await {
-                                let _ = sock.send_to(&resp, peer).await;
-                            }
+                            let resp = handler.process_slow(p, client).await;
+                            let _ = sock.send_to(&resp, peer).await;
                         });
                     }
                 }
@@ -122,18 +207,12 @@ pub async fn serve_udp(
 }
 
 /// TCP accept loop: one connection → a task that serves length-prefixed
-/// queries until idle or closed.
-///
-/// `conn_sem` caps the number of *concurrent connections* (distinct from the
-/// per-query `sem`): on saturation the new connection is dropped rather than
-/// spawning an unbounded task, so a connection flood — e.g. many sockets that
-/// send a length prefix then stall — can't exhaust tasks/memory. This mirrors
-/// the UDP shed.
-pub async fn serve_tcp(
-    listener: Arc<TcpListener>,
-    handler: Arc<Handler>,
-    sem: Arc<Semaphore>,
-    conn_sem: Arc<Semaphore>,
+/// queries until idle or closed. `listener` is the place of the address (see
+/// [`Origin`]).
+pub async fn serve_tcp<C: Store>(
+    sock: Arc<TcpListener>,
+    listener: usize,
+    intake: Arc<Intake<C>>,
     mut shutdown: Shutdown,
 ) {
     loop {
@@ -141,7 +220,7 @@ pub async fn serve_tcp(
             _ = shutdown.changed() => {
                 if is_shutdown(&shutdown) { break; }
             }
-            res = listener.accept() => {
+            res = sock.accept() => {
                 let (stream, peer) = match res {
                     Ok(v) => v,
                     Err(e) => {
@@ -152,15 +231,17 @@ pub async fn serve_tcp(
                     }
                 };
                 // Drop the connection when the pool is full (client may retry).
-                let Ok(conn_permit) = conn_sem.clone().try_acquire_owned() else {
+                let Ok(permit) = intake.tcp_conns.clone().try_acquire_owned() else {
+                    intake.turned_away.add_one();
                     continue;
                 };
-                let handler = handler.clone();
-                let sem = sem.clone();
+                let intake = intake.clone();
                 let shutdown = shutdown.clone();
+                let client = unmap_ip(peer.ip());
+                let from = Origin { client, listener };
                 tokio::spawn(async move {
-                    let _conn_permit = conn_permit;
-                    handle_tcp_conn(stream, unmap_ip(peer.ip()), handler, sem, shutdown).await;
+                    let _permit = permit;
+                    handle_tcp_conn(stream, from, intake, shutdown).await;
                 });
             }
         }
@@ -220,13 +301,13 @@ where
 /// Serve one connection until it goes idle, closes, or `shutdown` flips. The
 /// last matters for a client that never pauses: its connection would otherwise
 /// go on being answered by a configuration that has been replaced.
-async fn handle_tcp_conn(
+async fn handle_tcp_conn<C: Store>(
     stream: TcpStream,
-    client: std::net::IpAddr,
-    handler: Arc<Handler>,
-    sem: Arc<Semaphore>,
+    from: Origin,
+    intake: Arc<Intake<C>>,
     mut shutdown: Shutdown,
 ) {
+    let client = from.client;
     // Answers that finish while an earlier one is still unacknowledged must
     // not wait for the peer's delayed ACK.
     let _ = stream.set_nodelay(true);
@@ -265,8 +346,9 @@ async fn handle_tcp_conn(
         // cannot head-of-line block anything, and a task per query would cost
         // more than the work.
         let mut out = Vec::new();
-        match handler.process_fast(&req, client, false, &mut out) {
-            FastOutcome::Reply => {
+        match intake.handler.process_fast(&req, from, false, &mut out) {
+            FastOutcome::Reply(refresh) => {
+                intake.refresh(refresh, client, &intake.tcp);
                 if tx.send(out).await.is_err() {
                     break;
                 }
@@ -279,17 +361,16 @@ async fn handle_tcp_conn(
                 let Ok(slot) = inflight.clone().acquire_owned().await else {
                     break;
                 };
-                let Ok(permit) = sem.clone().acquire_owned().await else {
+                let Ok(permit) = intake.tcp.clone().acquire_owned().await else {
                     break;
                 };
-                let handler = handler.clone();
+                let handler = intake.handler.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
                     let _permit = permit;
-                    if let Some(resp) = handler.process_slow(p, client).await {
-                        let _ = tx.send(resp).await;
-                    }
+                    let resp = handler.process_slow(p, client).await;
+                    let _ = tx.send(resp).await;
                 });
             }
         }
@@ -303,6 +384,11 @@ async fn handle_tcp_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::KeyView;
+    use crate::handler::testing::{group, handler, step, Rig};
+    use crate::recent::Recent;
+    use crate::route::{Route, Router, Step};
+    use domain::base::iana::Rtype;
 
     /// `www.example.com.` in wire form.
     const NAME: &[u8] = b"\x03www\x07example\x03com\x00";
@@ -348,35 +434,18 @@ mod tests {
         format!("udp://{addr}")
     }
 
+    /// A handler that has all the time it takes `main` to answer: these tests
+    /// are about the front ends, not about the fallback.
     fn test_handler(main: Vec<String>) -> Arc<Handler> {
-        let fwd = |addrs: Vec<String>, ms: u64| {
-            crate::upstream::Forwarder::new(
-                addrs
-                    .iter()
-                    .map(|u| Arc::new(crate::upstream::Upstream::parse(u).unwrap()))
-                    .collect(),
-                Duration::from_millis(ms),
-            )
-        };
-        Arc::new(Handler {
-            main: Arc::new(fwd(main, 2000)),
-            // Past the upstream's own delay: these tests are about the TCP
-            // front-end, not about hedging.
-            hedge_after: Duration::from_millis(1500),
-            fallback: fwd(vec!["udp://127.0.0.1:1".to_string()], 200),
-            cache: Arc::new(crate::cache::Cache::new(64)),
-            fall_cache: Arc::new(crate::cache::Cache::new(64)),
-            force_fall: crate::forcefall::ForceFallMatcher::default(),
-            aaaa_mode: crate::handler::AaaaMode::No,
-            lite: true,
-            boguspriv: true,
-            block_svcb: true,
-            trust_rcodes: std::collections::HashSet::new(),
-            resolver: None,
-            hook_failed: None,
-            pplog: None,
-        })
+        let nobody = vec!["udp://127.0.0.1:1".to_string()];
+        Arc::new(Rig::new(main, nobody, [1500, 2000, 200], |_| ()).into_handler())
     }
+
+    const ROOM: Limits = Limits {
+        udp: 16,
+        tcp: 16,
+        tcp_conns: 16,
+    };
 
     /// Start a TCP front-end on an ephemeral port; returns its address, and
     /// what stops it.
@@ -386,13 +455,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        tokio::spawn(serve_tcp(
-            Arc::new(listener),
-            handler,
-            Arc::new(Semaphore::new(16)),
-            Arc::new(Semaphore::new(16)),
-            rx,
-        ));
+        let intake = Intake::new(handler, ROOM);
+        tokio::spawn(serve_tcp(Arc::new(listener), 0, intake, rx));
         (addr, tx)
     }
 
@@ -706,6 +770,191 @@ mod tests {
                 !accept_exhausted(&std::io::Error::from_raw_os_error(code)),
                 "errno {code} must not pause the accept loop"
             );
+        }
+    }
+
+    /// Whatever is turned away for want of room is counted: to the clients it
+    /// only looks like a slow network.
+    #[tokio::test]
+    async fn what_there_is_no_room_for_is_counted() {
+        let up = slow_upstream(Duration::from_millis(300)).await;
+        let one = Limits {
+            udp: 1,
+            tcp: 1,
+            tcp_conns: 1,
+        };
+        let intake = Intake::new(test_handler(vec![up]), one);
+        let (udp, tcp, _stop) = front_ends(&intake).await;
+        for qtype in [1, 15, 16] {
+            udp.send(&query_bytes(qtype, qtype)).await.unwrap();
+        }
+        assert_eq!(udp_reply(&udp).await.as_deref().map(msg_id), Some(1));
+        assert_eq!(intake.dropped.get(), 2);
+        intake.drained().await;
+
+        let mut held = TcpStream::connect(tcp).await.unwrap();
+        send_query(&mut held, &query_bytes(7, 28)).await;
+        assert!(read_msg(&mut held).await.is_some(), "it has been taken in");
+        let mut extra = TcpStream::connect(tcp).await.unwrap();
+        assert!(read_msg(&mut extra).await.is_none(), "closed at once");
+        assert_eq!(intake.turned_away.get(), 1);
+    }
+
+    /// Both front ends at work for `intake`; they stop when what comes with
+    /// their addresses is dropped.
+    async fn front_ends<C: Store>(
+        intake: &Arc<Intake<C>>,
+    ) -> (UdpSocket, std::net::SocketAddr, watch::Sender<bool>) {
+        front_ends_at(0, intake).await
+    }
+
+    async fn front_ends_at<C: Store>(
+        place: usize,
+        intake: &Arc<Intake<C>>,
+    ) -> (UdpSocket, std::net::SocketAddr, watch::Sender<bool>) {
+        let (stop, stopped) = watch::channel(false);
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (udp, tcp) = (sock.local_addr().unwrap(), listener.local_addr().unwrap());
+        tokio::spawn(serve_udp(sock, place, intake.clone(), stopped.clone()));
+        tokio::spawn(serve_tcp(
+            Arc::new(listener),
+            place,
+            intake.clone(),
+            stopped,
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(udp).await.unwrap();
+        (client, tcp, stop)
+    }
+
+    async fn udp_reply(client: &UdpSocket) -> Option<Vec<u8>> {
+        let mut buf = [0u8; 512];
+        let reply = tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf));
+        reply.await.ok().map(|n| buf[..n.unwrap()].to_vec())
+    }
+
+    /// Fails for one type of record.
+    struct Touchy(Route);
+
+    impl Router for Touchy {
+        fn route(&self, _: &[u8], qtype: Rtype, _: Origin) -> &Route {
+            assert_ne!(qtype, Rtype::TXT, "on purpose");
+            &self.0
+        }
+    }
+
+    /// One bug, one query without an answer.
+    #[tokio::test]
+    async fn a_panic_ends_no_front_end() {
+        let up = slow_upstream(Duration::ZERO).await;
+        let group = Arc::new(group(vec![up], Duration::from_secs(1), "cache"));
+        let mut handler = handler([]);
+        handler.router = Box::new(Touchy([step(&group, "test", 0, false)].into()));
+        let intake = Intake::new(Arc::new(handler), ROOM);
+        let (udp, tcp, _stop) = front_ends(&intake).await;
+
+        udp.send(&query_bytes(1, 16)).await.unwrap();
+        udp.send(&query_bytes(2, 1)).await.unwrap();
+        assert_eq!(udp_reply(&udp).await.as_deref().map(msg_id), Some(2));
+
+        let mut unlucky = TcpStream::connect(tcp).await.unwrap();
+        send_query(&mut unlucky, &query_bytes(3, 16)).await;
+        assert!(read_msg(&mut unlucky).await.is_none());
+        let mut next = TcpStream::connect(tcp).await.unwrap();
+        send_query(&mut next, &query_bytes(4, 1)).await;
+        assert_eq!(read_msg(&mut next).await.as_deref().map(msg_id), Some(4));
+        drop(next);
+        intake.drained().await;
+        let conns = intake.tcp_conns.acquire_many(ROOM.tcp_conns as u32);
+        let released = tokio::time::timeout(Duration::from_secs(2), conns).await;
+        assert!(released.is_ok(), "their places are free again");
+    }
+
+    /// A route for each of the addresses listened on.
+    struct ByListener(Vec<Route>);
+
+    impl Router for ByListener {
+        fn route(&self, _: &[u8], _: Rtype, from: Origin) -> &Route {
+            &self.0[from.listener]
+        }
+    }
+
+    #[tokio::test]
+    async fn a_route_can_depend_on_the_address_a_query_came_in_on() {
+        let up = slow_upstream(Duration::ZERO).await;
+        let new = |url| Arc::new(group(vec![url], Duration::from_secs(1), "cache"));
+        let groups = [new(up.clone()), new(up)];
+        let routes = groups
+            .iter()
+            .map(|g| [step(g, "test", 0, false)].into())
+            .collect();
+        let mut handler = handler([]);
+        handler.router = Box::new(ByListener(routes));
+        let intake = Intake::new(Arc::new(handler), ROOM);
+        for (place, group) in groups.iter().enumerate() {
+            let (udp, tcp, _stop) = front_ends_at(place, &intake).await;
+            udp.send(&query_bytes(1, 1)).await.unwrap();
+            assert!(udp_reply(&udp).await.is_some());
+            assert_eq!(group.upstreams.counts.asked.get(), 1);
+            let mut conn = TcpStream::connect(tcp).await.unwrap();
+            send_query(&mut conn, &query_bytes(2, 15)).await;
+            assert!(read_msg(&mut conn).await.is_some());
+            assert_eq!(group.upstreams.counts.asked.get(), 2);
+        }
+    }
+
+    /// What a reply leaves to do is done once it is out, if there is room.
+    #[tokio::test]
+    async fn a_refresh_keeps_no_client_waiting() {
+        let key = crate::cache::KeyRef::new(NAME, 1, 1, crate::util::hash(NAME));
+        let no_room = Limits {
+            udp: 0,
+            tcp: 0,
+            ..ROOM
+        };
+        for (over_tcp, limits) in [
+            (false, ROOM),
+            (true, ROOM),
+            (false, no_room),
+            (true, no_room),
+        ] {
+            // The first group had nothing for the name, long ago.
+            let mut long_ago = Recent::new(8, Duration::from_secs(600));
+            long_ago.note(key.full_hash());
+            long_ago.grow_old();
+            let slow = slow_upstream(Duration::from_millis(100)).await;
+            let first = Arc::new(group(vec![slow], Duration::from_secs(1), "first"));
+            let quick = slow_upstream(Duration::ZERO).await;
+            let second = Arc::new(group(vec![quick], Duration::from_secs(1), "second"));
+            let fill = handler([step(&second, "test", 0, false)]);
+            let ip = IpAddr::from([127, 0, 0, 1]);
+            fill.process(query_bytes(1, 1), ip, true).await.unwrap();
+            let route = [
+                Step {
+                    passed: Some(Arc::new(long_ago)),
+                    ..step(&first, "test", 0, false)
+                },
+                step(&second, "test", 0, false),
+            ];
+            let intake = Intake::new(Arc::new(handler(route)), limits);
+            let (udp, tcp, _stop) = front_ends(&intake).await;
+
+            let started = std::time::Instant::now();
+            if over_tcp {
+                let mut conn = TcpStream::connect(tcp).await.unwrap();
+                send_query(&mut conn, &query_bytes(5, 1)).await;
+                assert_eq!(read_msg(&mut conn).await.as_deref().map(msg_id), Some(5));
+            } else {
+                udp.send(&query_bytes(5, 1)).await.unwrap();
+                assert_eq!(udp_reply(&udp).await.as_deref().map(msg_id), Some(5));
+            }
+            assert!(started.elapsed() < Duration::from_millis(90));
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let refreshed = first.cache.hit(&key).is_some();
+            assert_eq!(refreshed, limits == ROOM, "over TCP: {over_tcp}");
+            assert_eq!(intake.dropped.get(), 0, "no client went without");
         }
     }
 }

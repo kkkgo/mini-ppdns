@@ -4,12 +4,13 @@
 //!
 //! Every line is `YYYY/MM/DD HH:MM:SS ` (second precision, in the **system-local
 //! timezone**; UTC+8 only as the tzdata-missing fallback — see
-//! [`append_timestamp`]) followed by an optional level tag (`[WARN]`/`[ERROR]`,
+//! `append_timestamp`) followed by an optional level tag (`[WARN]`/`[ERROR]`,
 //! colored; info/debug have none) and the message body. Output goes to stderr;
 //! colors are emitted only when stderr is a TTY. Query-line field order:
 //! `<client> <route> [-> <upstream>] <qtype> <domain> <rcode> [<ms>ms] [extra]`.
 
 use std::fmt::{Display, Write as _};
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -133,7 +134,16 @@ fn emit(prefix: &str, body: &str) {
     append_timestamp(&mut line);
     line.push_str(prefix);
     line.push_str(body);
-    eprintln!("{line}");
+    write_line(line);
+}
+
+/// Write one line to stderr, and drop it if stderr will not take it: the disk
+/// behind a redirected log can fill up and the reader of a pipe can go away,
+/// and neither may stop DNS. `eprintln!` panics on a failed write, which ends
+/// the process.
+fn write_line(mut line: String) {
+    line.push('\n');
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
 /// Info line (no level tag).
@@ -272,7 +282,7 @@ pub fn query(q: &Query) {
         s.push(' ');
         seg(&mut s, C_EXTRA, extra);
     }
-    eprintln!("{s}");
+    write_line(s);
 }
 
 #[cfg(test)]

@@ -11,7 +11,9 @@
 //! and neither side needs a clock for it.
 //!
 //! This module checks a change and stages it; running it, on trial until the
-//! server has been heard from under it, is up to `app`.
+//! server has been heard from under it, is up to the [`Supervisor`].
+//!
+//! [`Supervisor`]: super::Supervisor
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,15 +25,13 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use super::{Plan, Source};
 use crate::conffile::{self, rev_of, Block, Document, Rev, Staged};
-use crate::config::{locked_change, parse_ini, Config, RemoteConfig};
-use crate::log;
-use crate::plan::{Plan, Source};
 use crate::pplog::{room_in, Peer};
-use crate::sysinfo;
+use crate::settings::{Pplog, RemoteConfig};
+use crate::{ini, log, sysinfo};
 
 const PROTOCOL: u8 = 1;
-const PRODUCT: &str = "mini-ppdns";
 
 /// Frame types.
 const STATUS: u8 = 30;
@@ -134,17 +134,17 @@ impl Txn {
 }
 
 /// What a control channel reports to whoever runs the configuration.
-pub enum Event {
+pub enum Event<S: Source> {
     /// The server answered the control channel of this configuration, by its
     /// [`Control::id`].
     Contact(u32),
     /// Run this instead. The transaction is already marked `Applying`.
-    Apply(Box<Change>),
+    Apply(Box<Change<S>>),
 }
 
 /// A configuration the server asked for, checked and ready to run.
-pub struct Change {
-    pub plan: Plan,
+pub struct Change<S: Source> {
+    pub plan: Plan<S::Own>,
     pub doc: Arc<Document>,
     /// The file to put in place once the change is confirmed. `None` when it
     /// already reads like this.
@@ -153,21 +153,21 @@ pub struct Change {
 }
 
 /// The control channel of one running configuration.
-pub struct Control {
+pub struct Control<S: Source> {
     /// Which configuration this speaks for.
     pub id: u32,
-    pub source: Arc<Source>,
+    pub source: Arc<S>,
     /// The text the configuration was made from.
     pub running: Arc<Document>,
     pub access: RemoteConfig,
     pub peer: Arc<Peer>,
     pub txn: Arc<watch::Sender<Txn>>,
-    pub events: mpsc::UnboundedSender<Event>,
+    pub events: mpsc::UnboundedSender<Event<S>>,
     /// When the process started.
     pub started: std::time::Instant,
 }
 
-impl Control {
+impl<S: Source> Control<S> {
     /// Serve until `stop` flips, which it does before anything about the
     /// configuration that takes over is put on record.
     pub async fn run(self, mut stop: watch::Receiver<bool>) {
@@ -261,14 +261,14 @@ struct Upload {
     script: Vec<u8>,
 }
 
-struct Session {
-    ctl: Control,
+struct Session<S: Source> {
+    ctl: Control<S>,
     path: PathBuf,
     device: [u8; 8],
     file: Snapshot,
     upload: Upload,
     /// What an APPLY has come to, until its reply is out.
-    verdict: Option<(Txn, Option<Change>)>,
+    verdict: Option<(Txn, Option<Change<S>>)>,
     /// `None` until dialed, and again once it has failed.
     sock: Option<UdpSocket>,
     dials: usize,
@@ -283,8 +283,8 @@ struct Session {
     packet: Vec<u8>,
 }
 
-impl Session {
-    fn new(ctl: Control, path: PathBuf) -> Session {
+impl<S: Source> Session<S> {
+    fn new(ctl: Control<S>, path: PathBuf) -> Session<S> {
         Session {
             device: device_id(&ctl.peer.uuid, &path),
             file: Snapshot {
@@ -439,8 +439,8 @@ impl Session {
         b.extend_from_slice(&self.ctl.running.rev);
         put_txn(&mut b, txn);
         put_str(&mut b, &sysinfo::hostname(), MAX_NAME);
-        put_str(&mut b, PRODUCT, MAX_NAME);
-        put_str(&mut b, crate::VERSION, MAX_NAME);
+        put_str(&mut b, S::NAME, MAX_NAME);
+        put_str(&mut b, S::VERSION, MAX_NAME);
         put_str(&mut b, &self.ctl.source.overrides().join(","), 255);
         b
     }
@@ -643,7 +643,7 @@ impl Session {
         let (source, access) = (self.ctl.source.clone(), self.ctl.access);
         let (path, old) = (self.path.clone(), self.file.doc.clone());
         let ready = blocking(move || {
-            let mut change = prepare(&source, access, &path, old, &script)?;
+            let mut change = prepare(&*source, access, &path, old, &script)?;
             change.trial = Duration::from_secs(trial.into());
             Ok(change)
         });
@@ -676,13 +676,13 @@ impl Session {
 
 /// Make the change `script` asks for to `old`, the file's text, and check it
 /// as far as that goes without running it.
-fn prepare(
-    source: &Source,
+fn prepare<S: Source>(
+    source: &S,
     access: RemoteConfig,
     path: &Path,
     old: Arc<Document>,
     script: &[u8],
-) -> Result<Change, String> {
+) -> Result<Change<S>, String> {
     let doc = match script.is_empty() {
         true => old.clone(),
         false => Arc::new(Document::new(conffile::edited(&old.text, script)?)),
@@ -691,14 +691,13 @@ fn prepare(
         return Err("the edited config file would be too large".to_string());
     }
     if doc.rev != old.rev {
-        let mut now = Config::default();
-        parse_ini(&old.text, &mut now, &mut Vec::new());
         // Whoever has just tightened the file on the device means it, reloaded
         // or not.
-        match access.min(now.remote_config) {
+        match access.min(Pplog::of(&old.text).remote_config) {
             RemoteConfig::No => return Err("remote_config is off in the config file".to_string()),
             RemoteConfig::Yes => {
-                if let Some(what) = locked_change(&old.text, &doc.text) {
+                let locked = [S::LOCKED, &Pplog::LOCKED].concat();
+                if let Some(what) = ini::changed(&locked, &old.text, &doc.text) {
                     return Err(format!(
                         "{what} can only be changed on the device (or with remote_config=full)"
                     ));
@@ -775,6 +774,7 @@ fn device_id(uuid: &[u8; 16], path: &Path) -> [u8; 8] {
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::Small;
     use super::*;
     use crate::conffile::tests::Dir;
 
@@ -783,8 +783,8 @@ mod tests {
     /// A control channel's session on a config file reading `text`, whose
     /// requests are put to it directly.
     struct Device {
-        session: Session,
-        events: mpsc::UnboundedReceiver<Event>,
+        session: Session<Small>,
+        events: mpsc::UnboundedReceiver<Event<Small>>,
         path: PathBuf,
         _dir: Dir,
     }
@@ -792,12 +792,11 @@ mod tests {
     impl Device {
         fn new(access: RemoteConfig, text: &str) -> Device {
             let dir = Dir::new();
-            let path = dir.file("mini.ini", text);
-            let args = ["-config".to_string(), path.display().to_string()];
+            let path = dir.file("small.ini", text);
             let (tx, events) = mpsc::unbounded_channel();
             let ctl = Control {
                 id: 1,
-                source: Arc::new(Source::new(crate::cli::parse(args).unwrap())),
+                source: Arc::new(Small(path.clone())),
                 running: Arc::new(Document::new(text.to_string())),
                 access,
                 peer: Arc::new(Peer::new("127.0.0.1:1", UUID)),
@@ -856,7 +855,7 @@ mod tests {
             self.apply(txn, rev_of(text.as_bytes()), &script).await
         }
 
-        fn change(&mut self) -> Option<Change> {
+        fn change(&mut self) -> Option<Change<Small>> {
             match self.events.try_recv() {
                 Ok(Event::Apply(change)) => Some(*change),
                 Ok(Event::Contact(_)) => panic!("nobody was in contact"),

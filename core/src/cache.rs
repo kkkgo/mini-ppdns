@@ -1,20 +1,115 @@
 // Copyright (c) 2026, https://blog.03k.org. All rights reserved.
 
-//! Sharded TTL cache. Keyed by the lower-cased
-//! wire name + qtype + qclass, values are `Arc<CachedMsg>` (owned records +
-//! rcode). Sharding by the per-process keyed name hash keeps lock contention
-//! low under load.
+//! What was said before: the [`Store`] a group's answers are kept in, and
+//! [`Cache`], a simple one.
+//!
+//! `Cache` is sharded and keyed by the lower-cased wire name + qtype + qclass,
+//! values are `Arc<CachedMsg>` (owned records + rcode). Sharding by the
+//! per-process keyed name hash keeps lock contention low under load.
 
+use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use domain::base::iana::Rcode;
+use domain::base::iana::{Rcode, Rtype};
 use domain::base::rdata::ComposeRecordData;
+use domain::base::Message;
 use hashbrown::HashTable;
 
-use crate::dns::OwnedRecord;
+use crate::dns::{self, ClientEdns, OwnedRecord, ResponseData};
+use crate::route::Condition;
+use crate::sync::Mutex;
 use crate::util::{hash, hash_extend};
+
+/// Where the answers of a group are kept.
+///
+/// The handler looks here before it asks anybody, on the loops that take the
+/// queries in, so nothing in here may block.
+pub trait Store: Send + Sync + 'static {
+    type Found: Found;
+
+    /// The answer to hand out for `key`, if there is one.
+    fn find(&self, key: &KeyRef<'_>) -> Option<Self::Found>;
+
+    /// Take in `msg`, the group's latest word on `key`. What it does to an
+    /// older one is up to the store: a "no" or an error code need not displace
+    /// records that can still be handed out.
+    fn keep(&self, key: CacheKey, msg: CachedMsg, life: Life);
+
+    /// Give back the memory of what will not be handed out any more. Called
+    /// every few seconds.
+    fn sweep(&self);
+
+    fn stats(&self) -> CacheStats;
+}
+
+/// For how long an answer is good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Life {
+    /// For so many seconds, going by its records. Zero is for one that is only
+    /// worth keeping for the retries about to come in.
+    Records(u32),
+    /// It is a "no", which has no records to go by.
+    Negative {
+        /// The most seconds its zone allows (RFC 2308 §5).
+        cap: u32,
+        /// Whether nobody who was asked knew better, as opposed to nobody else
+        /// having answered.
+        confirmed: bool,
+    },
+}
+
+/// An answer out of a [`Store`]. The methods with a body go through
+/// [`message`](Found::message); a store that does not keep records will want to
+/// do without.
+pub trait Found: Send {
+    fn message(&self) -> Cow<'_, CachedMsg>;
+
+    /// The TTL to hand it out with.
+    fn ttl_left(&self) -> u32;
+
+    /// Whether it is past its time. It still serves a client that would have to
+    /// wait otherwise, but not in place of asking the group it came from.
+    fn is_stale(&self) -> bool {
+        false
+    }
+
+    /// Whether a new answer should be fetched for the store once this one has
+    /// been handed out. The store must not say so for every query that finds the
+    /// entry, or each would set off another round of questions.
+    fn wants_refresh(&self) -> bool {
+        false
+    }
+
+    fn rcode(&self) -> Rcode {
+        self.message().rcode
+    }
+
+    /// Whether it has no answer records.
+    fn is_empty(&self) -> bool {
+        self.message().answers.is_empty()
+    }
+
+    /// Whether its addresses satisfy `condition`.
+    fn meets(&self, condition: &Condition, qtype: Rtype) -> bool {
+        condition(qtype, &mut dns::addresses(&self.message().answers))
+    }
+
+    /// Write it into `out` as the response `to` a query, replacing what is
+    /// there.
+    fn respond(&self, to: &Asker<'_>, out: &mut Vec<u8>);
+}
+
+/// Whom a stored answer is for, and what it has to look like.
+pub struct Asker<'a> {
+    pub query: &'a Message<&'a [u8]>,
+    pub qtype: Rtype,
+    pub edns: Option<ClientEdns>,
+    /// Longest response over UDP; `None` over TCP.
+    pub udp_limit: Option<u16>,
+    /// The TTL its answers get.
+    pub ttl: u32,
+}
 
 /// How many entries to sample when choosing a cap-eviction victim.
 const EVICT_SAMPLE: usize = 8;
@@ -54,6 +149,12 @@ struct Shard {
     /// Sum of the `cost` of every entry in `table`. Every path that adds or
     /// removes a slot goes through a `Shard` method that keeps this in step.
     bytes: usize,
+    /// Counted here (see [`CacheStats`]), where the lock already taken makes it
+    /// free of charge: a counter shared by all shards would be the one thing
+    /// every cache hit on every core contends for.
+    hits: usize,
+    misses: usize,
+    evicted: usize,
 }
 
 struct Slot {
@@ -227,6 +328,7 @@ impl Shard {
             None => (0..buckets).find(|&b| self.table.get_bucket(b).is_some())?,
         };
         let slot = self.table.get_bucket_entry(b).ok()?.remove().0;
+        self.evicted += 1;
         Some(self.release(slot))
     }
 
@@ -362,6 +464,7 @@ impl PartialEq for dyn KeyView + '_ {
 impl Eq for dyn KeyView + '_ {}
 
 /// A cached response: enough to rebuild the client answer with a fresh TTL.
+#[derive(Clone)]
 pub struct CachedMsg {
     pub rcode: Rcode,
     pub answers: Vec<OwnedRecord>,
@@ -399,6 +502,30 @@ pub struct Hit {
     /// is the shortest answer TTL, not every record's: a record outside the
     /// answer section can run out sooner.
     pub age: u32,
+}
+
+impl Found for Hit {
+    fn message(&self) -> Cow<'_, CachedMsg> {
+        Cow::Borrowed(&self.msg)
+    }
+
+    fn ttl_left(&self) -> u32 {
+        self.ttl_left
+    }
+
+    fn respond(&self, to: &Asker<'_>, out: &mut Vec<u8>) {
+        let data = ResponseData {
+            rcode: self.msg.rcode,
+            answers: &self.msg.answers,
+            authority: &self.msg.authority,
+            additional: &self.msg.additional,
+            ttl_override: Some(to.ttl),
+            age: Some(self.age),
+            edns: to.edns,
+            shuffle_qtype: Some(to.qtype),
+        };
+        dns::build_response_into(to.query, &data, to.udp_limit, out);
+    }
 }
 
 struct Entry {
@@ -440,6 +567,19 @@ pub struct Cache {
     max_entry_bytes: usize,
 }
 
+/// What a cache holds, and what it has done since it was made.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CacheStats {
+    /// Entries, among them expired ones only remembered for having been
+    /// negative.
+    pub entries: usize,
+    pub bytes: usize,
+    pub hits: usize,
+    pub misses: usize,
+    /// Entries that had to make room for others.
+    pub evicted: usize,
+}
+
 impl Cache {
     /// Build a cache with roughly `total_cap` total entries across shards,
     /// and `total_cap` × [`ENTRY_BYTES`] of records.
@@ -479,8 +619,12 @@ impl Cache {
         (cost <= self.max_entry_bytes).then_some(cost as u32)
     }
 
+    /// The shard a key belongs to. The bits that say so are the same for every
+    /// key in it, so they have to be ones its table does not use: that starts
+    /// its search from the lowest bits and tells entries apart by the topmost
+    /// seven of a `usize`.
     fn shard(&self, key: &dyn KeyView) -> &Mutex<Shard> {
-        let idx = (key.full_hash() as usize) & self.shard_mask;
+        let idx = (key.full_hash() >> 40) as usize & self.shard_mask;
         &self.shards[idx]
     }
 
@@ -494,40 +638,58 @@ impl Cache {
     /// [`get`](Self::get), and how long the records have been held.
     pub fn hit(&self, key: &dyn KeyView) -> Option<Hit> {
         let now = Instant::now();
-        let mut shard = self.shard(key).lock().unwrap();
-        let entry = shard.get(key)?;
-        if entry.expires > now {
-            let secs = (entry.expires - now).as_secs();
-            let ttl_left = if secs < 1 {
-                1
-            } else {
-                secs.min(u32::MAX as u64) as u32
-            };
-            let age = now.saturating_duration_since(entry.msg.stored).as_secs();
-            return Some(Hit {
-                msg: entry.msg.clone(),
-                ttl_left,
-                age: age.min(u64::from(u32::MAX)) as u32,
-            });
-        }
-        // Expired, but still remembering how often this name came back
-        // negative: keep it for the escalation, never serve it.
-        if entry.strikes > 0 && entry.expires + NEG_GRACE > now {
-            return None;
-        }
-        // Expired: evict in place, and free it once the lock is released. A
-        // second probe, so the hit path above stays a plain lookup.
-        let dead = shard.remove(key);
+        let mut shard = self.shard(key).lock();
+        let dead = match shard.get(key) {
+            Some(entry) if entry.expires > now => {
+                let secs = (entry.expires - now).as_secs();
+                let ttl_left = if secs < 1 {
+                    1
+                } else {
+                    secs.min(u32::MAX as u64) as u32
+                };
+                let age = now.saturating_duration_since(entry.msg.stored).as_secs();
+                let hit = Hit {
+                    msg: entry.msg.clone(),
+                    ttl_left,
+                    age: age.min(u64::from(u32::MAX)) as u32,
+                };
+                shard.hits += 1;
+                return Some(hit);
+            }
+            // Expired, but still remembering how often this name came back
+            // negative: keep it for the escalation, never serve it.
+            Some(entry) if entry.strikes > 0 && entry.expires + NEG_GRACE > now => None,
+            // Expired: evict in place, and free it once the lock is released.
+            // A second probe, so the hit path above stays a plain lookup.
+            Some(_) => shard.remove(key),
+            None => None,
+        };
+        shard.misses += 1;
         drop(shard);
         drop(dead);
         None
+    }
+
+    /// How the cache is doing. Looks at one shard after the other, so the
+    /// figures of a busy cache are only nearly of the same moment.
+    pub fn stats(&self) -> CacheStats {
+        let mut all = CacheStats::default();
+        for shard in self.shards.iter() {
+            let shard = shard.lock();
+            all.entries += shard.table.len();
+            all.bytes += shard.bytes;
+            all.hits = all.hits.wrapping_add(shard.hits);
+            all.misses = all.misses.wrapping_add(shard.misses);
+            all.evicted = all.evicted.wrapping_add(shard.evicted);
+        }
+        all
     }
 
     /// Store `msg` under `key` for `ttl_secs`, clamped to `[1, MAX_TTL_SECS]`:
     /// a zero TTL is treated as 1s so an immediately-retried query still hits
     /// the cache, and an oversized TTL must not pin the entry (see
     /// `MAX_TTL_SECS`). An answer too large to cache (see
-    /// [`MAX_ENTRY_BYTES`]) is not stored.
+    /// `MAX_ENTRY_BYTES`) is not stored.
     pub fn store(&self, key: CacheKey, msg: Arc<CachedMsg>, ttl_secs: u32) {
         let Some(cost) = self.admit(&key, &msg) else {
             return;
@@ -541,7 +703,7 @@ impl Cache {
             confirmed: false,
         };
         let mut displaced = Displaced::default();
-        let mut shard = self.shard(&key).lock().unwrap();
+        let mut shard = self.shard(&key).lock();
         shard.put(key, entry, self.limits(), &mut displaced);
         drop(shard);
         drop(displaced);
@@ -575,7 +737,7 @@ impl Cache {
         let Some(cost) = self.admit(&key, &msg) else {
             return 0;
         };
-        let mut shard = self.shard(&key).lock().unwrap();
+        let mut shard = self.shard(&key).lock();
         let now = Instant::now();
         let live_negative = shard.get(&key).is_some_and(|e| {
             e.expires > now
@@ -646,11 +808,14 @@ impl Cache {
         ttl
     }
 
-    /// Drop every entry (used when the hook marks the main DNS down).
+    /// Drop every entry.
     pub fn flush(&self) {
         for shard in self.shards.iter() {
+            let mut shard = shard.lock();
+            shard.bytes = 0;
+            let all = std::mem::take(&mut shard.table);
             // Freed after the lock is released, like everything else removed.
-            let all = std::mem::take(&mut *shard.lock().unwrap());
+            drop(shard);
             drop(all);
         }
     }
@@ -667,7 +832,7 @@ impl Cache {
         let now = Instant::now();
         let mut dead = Vec::new();
         for shard in self.shards.iter() {
-            shard.lock().unwrap().drain_unwanted(
+            shard.lock().drain_unwanted(
                 |e| e.expires > now || (e.strikes > 0 && e.expires + NEG_GRACE > now),
                 &mut dead,
             );
@@ -684,7 +849,6 @@ impl Cache {
             .iter()
             .map(|s| {
                 s.lock()
-                    .unwrap()
                     .table
                     .iter()
                     .filter(|s| s.entry.expires > now)
@@ -703,7 +867,7 @@ impl Cache {
     /// receive time moves back with it.
     #[cfg(test)]
     pub fn age_entry(&self, key: &dyn KeyView, by: Duration) {
-        let mut shard = self.shard(key).lock().unwrap();
+        let mut shard = self.shard(key).lock();
         if let Some(entry) = shard.get_mut(key) {
             entry.expires -= by;
             let m = &entry.msg;
@@ -723,7 +887,7 @@ impl Cache {
         self.shards
             .iter()
             .map(|s| {
-                let s = s.lock().unwrap();
+                let s = s.lock();
                 for slot in s.table.iter() {
                     assert_eq!(
                         slot.entry.cost as usize,
@@ -740,6 +904,32 @@ impl Cache {
     }
 }
 
+impl Store for Cache {
+    type Found = Hit;
+
+    fn find(&self, key: &KeyRef<'_>) -> Option<Hit> {
+        self.hit(key)
+    }
+
+    fn keep(&self, key: CacheKey, msg: CachedMsg, life: Life) {
+        let msg = Arc::new(msg);
+        match life {
+            Life::Records(ttl) => self.store(key, msg, ttl),
+            Life::Negative { cap, confirmed } => {
+                self.store_negative(key, msg, cap, confirmed);
+            }
+        }
+    }
+
+    fn sweep(&self) {
+        Cache::sweep(self);
+    }
+
+    fn stats(&self) -> CacheStats {
+        Cache::stats(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -751,6 +941,31 @@ mod tests {
         // not a detail.
         let size = std::mem::size_of::<Entry>();
         assert!(size <= 32, "a cache entry grew to {size} bytes");
+    }
+
+    #[test]
+    fn the_cache_counts_what_it_is_asked_and_what_it_gives_up() {
+        let c = Cache::new(64); // one entry per shard
+        let (here, gone) = (key("here", 1), key("gone", 1));
+        c.store(here.clone(), msg(), 60);
+        c.store(gone.clone(), msg(), 60);
+        c.age_entry(&gone, Duration::from_secs(61));
+        assert!(c.get(&here).is_some() && c.get(&here).is_some());
+        assert!(c.get(&gone).is_none(), "expired");
+        assert!(c.get(&gone).is_none(), "and no longer there at all");
+        let now = c.stats();
+        assert_eq!((now.hits, now.misses, now.entries), (2, 2, 1));
+        assert_eq!(now.bytes, c.bytes());
+        for i in 0..1000 {
+            c.store(key(&format!("n{i}"), 1), msg(), 60);
+        }
+        let full = c.stats();
+        assert_eq!(full.evicted, 1001 - full.entries);
+        // Emptying the cache is no reason to forget how it did.
+        c.flush();
+        let empty = c.stats();
+        assert_eq!((empty.entries, empty.bytes), (0, 0));
+        assert_eq!((empty.hits, empty.evicted), (2, full.evicted));
     }
 
     fn negative_msg() -> Arc<CachedMsg> {
@@ -851,7 +1066,7 @@ mod tests {
             }
         });
         let (expires, strikes) = {
-            let shard = cache.shard(&key).lock().unwrap();
+            let shard = cache.shard(&key).lock();
             let entry = shard.get(&key).unwrap();
             (entry.expires, entry.strikes)
         };
@@ -859,7 +1074,7 @@ mod tests {
 
         // A late reply must not restart that period's clock, either.
         cache.store_negative(key.clone(), negative_msg(), 86_400, true);
-        assert_eq!(cache.shard(&key).lock().unwrap()[&key].expires, expires);
+        assert_eq!(cache.shard(&key).lock()[&key].expires, expires);
         cache.age_entry(&key, Duration::from_secs(u64::from(NEG_TTL_FLOOR)));
         assert_eq!(
             cache.store_negative(key, negative_msg(), 86_400, true),
@@ -895,9 +1110,9 @@ mod tests {
         );
         assert!(cache.store_negative(key.clone(), negative_msg(), 86_400, false) <= NEG_TTL_FLOOR);
         assert!(cache.store_negative(key.clone(), negative_msg(), 5, true) <= 5);
-        let expires = cache.shard(&key).lock().unwrap()[&key].expires;
+        let expires = cache.shard(&key).lock()[&key].expires;
         cache.store_negative(key.clone(), negative_msg(), 86_400, true);
-        let shard = cache.shard(&key).lock().unwrap();
+        let shard = cache.shard(&key).lock();
         assert_eq!(shard[&key].expires, expires);
         assert_eq!(shard[&key].strikes, 2);
     }
@@ -907,13 +1122,13 @@ mod tests {
         let cache = Cache::new(1024);
         let key = neg_key("first-confirmation.example");
         cache.store_negative(key.clone(), negative_msg(), 86_400, false);
-        let expires = cache.shard(&key).lock().unwrap()[&key].expires;
+        let expires = cache.shard(&key).lock()[&key].expires;
         for _ in 0..3 {
             assert!(
                 cache.store_negative(key.clone(), negative_msg(), 86_400, true) <= NEG_TTL_FLOOR
             );
         }
-        let shard = cache.shard(&key).lock().unwrap();
+        let shard = cache.shard(&key).lock();
         assert_eq!(shard[&key].expires, expires);
         assert_eq!(shard[&key].strikes, 1);
     }
@@ -963,20 +1178,20 @@ mod tests {
             }),
             10,
         );
-        assert_eq!(cache.shard(&key).lock().unwrap()[&key].strikes, 0);
+        assert_eq!(cache.shard(&key).lock()[&key].strikes, 0);
         let nodata = msg();
         // The live positive answer must not be mistaken for a live negative.
         assert_eq!(
             cache.store_negative(key.clone(), nodata.clone(), 86_400, true),
             NEG_TTL_FLOOR
         );
-        let expires = cache.shard(&key).lock().unwrap()[&key].expires;
+        let expires = cache.shard(&key).lock()[&key].expires;
         for _ in 0..12 {
             assert!(
                 cache.store_negative(key.clone(), nodata.clone(), 86_400, true) <= NEG_TTL_FLOOR
             );
         }
-        let shard = cache.shard(&key).lock().unwrap();
+        let shard = cache.shard(&key).lock();
         assert_eq!(shard[&key].expires, expires);
         assert_eq!(shard[&key].strikes, 1);
         assert!(shard[&key].msg.answers.is_empty());
@@ -1040,6 +1255,23 @@ mod tests {
             authority: Vec::new(),
             additional: Vec::new(),
         })
+    }
+
+    /// Keys that share the bits a table starts its search from pile up behind
+    /// one another, and every lookup walks past them.
+    #[test]
+    fn the_keys_of_one_shard_start_their_search_all_over_its_table() {
+        let c = Cache::new(64 * 1024);
+        for i in 0..32 * 1024 {
+            c.store(key(&format!("n{i}.example."), 1), msg(), 300);
+        }
+        for shard in &c.shards {
+            let shard = shard.lock();
+            let starts: std::collections::HashSet<u64> =
+                shard.table.iter().map(|s| s.key.key_hash() & 63).collect();
+            // About 512 entries over 64 places: hardly any stays empty.
+            assert!(starts.len() > 48, "only {} places used", starts.len());
+        }
     }
 
     #[test]
@@ -1297,7 +1529,7 @@ mod tests {
         c.store(k.clone(), msg(), 5);
         c.age_entry(&k, Duration::from_secs(6));
         assert!(c.get(&k).is_none(), "an expired entry is never served");
-        assert_eq!(c.shard(&k).lock().unwrap().len(), 0, "and it is gone");
+        assert_eq!(c.shard(&k).lock().len(), 0, "and it is gone");
     }
 
     /// No entry is out of eviction's reach. With every expiry equal, the

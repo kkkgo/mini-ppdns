@@ -24,7 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@master
 
       - name: Test
-        run: cargo test --all
+        run: cargo test --workspace
 
   build:
     name: Build ${{ matrix.uname_m }}
@@ -57,7 +57,7 @@ jobs:
 
       - name: Compute reproducible version
         run: |
-          LAST=$(git log -1 --format=%H -- '*.rs' Cargo.toml Cargo.lock)
+          LAST=$(git log -1 --format=%H -- '*.rs' '*Cargo.toml' Cargo.lock)
           [ -z "$LAST" ] && LAST=$(git rev-parse HEAD)
           HASH=$(git rev-parse --short "$LAST")
           EPOCH=$(git log -1 --format=%ct "$LAST")

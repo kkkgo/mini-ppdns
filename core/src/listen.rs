@@ -22,6 +22,14 @@ pub struct Bound {
     pub udp: Vec<Arc<UdpSocket>>,
 }
 
+/// An address to serve on.
+pub struct Front {
+    /// Its place in the list that asked for it.
+    pub listener: usize,
+    pub addr: SocketAddr,
+    pub sockets: Bound,
+}
+
 #[derive(Default)]
 pub struct Sockets {
     bound: HashMap<SocketAddr, Bound>,
@@ -39,15 +47,15 @@ impl Sockets {
         &mut self,
         listen: &[String],
         configured: bool,
-    ) -> Result<Vec<(SocketAddr, Bound)>, String> {
-        let mut list: Vec<(SocketAddr, Bound)> = Vec::new();
-        for name in listen {
+    ) -> Result<Vec<Front>, String> {
+        let mut list: Vec<Front> = Vec::new();
+        for (listener, name) in listen.iter().enumerate() {
             // TCP first, and without SO_REUSEPORT: this bind is what makes the
             // whole address exclusive. The UDP shards *do* set SO_REUSEPORT
             // and would otherwise happily share the port with a second
             // instance, leaving the kernel to split clients between two
             // configurations.
-            let (addr, mut bound) = match self.tcp(name).await {
+            let (addr, mut sockets) = match self.tcp(name).await {
                 Ok(found) => found,
                 Err(e) => {
                     let msg = format!("listen tcp://{name} err: {e}");
@@ -58,12 +66,12 @@ impl Sockets {
                     continue;
                 }
             };
-            if list.iter().any(|(a, _)| *a == addr) {
+            if list.iter().any(|front| front.addr == addr) {
                 continue;
             }
-            if bound.udp.is_empty() {
+            if sockets.udp.is_empty() {
                 match bind_udp(addr) {
-                    Ok(shards) => bound.udp = shards,
+                    Ok(shards) => sockets.udp = shards,
                     Err(e) => {
                         let msg = format!("listen udp://{name} err: {e}");
                         if configured {
@@ -73,8 +81,12 @@ impl Sockets {
                     }
                 }
             }
-            self.bound.insert(addr, bound.clone());
-            list.push((addr, bound));
+            self.bound.insert(addr, sockets.clone());
+            list.push(Front {
+                listener,
+                addr,
+                sockets,
+            });
         }
         if list.is_empty() {
             return Err("failed to listen on any address".into());
@@ -161,11 +173,11 @@ fn bind_udp_shard(addr: SocketAddr, reuseport: bool) -> std::io::Result<UdpSocke
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An address free for both protocols at the time of asking.
-    fn free() -> String {
+    pub fn free() -> String {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         tcp.local_addr().unwrap().to_string()
     }
@@ -176,15 +188,18 @@ mod tests {
         let (a, b) = (free(), free());
         let first = sockets.bind(&[a.clone(), a.clone()], true).await.unwrap();
         assert_eq!(first.len(), 1, "an address given twice is served once");
-        assert!(!first[0].1.udp.is_empty());
+        assert!(!first[0].sockets.udp.is_empty());
 
-        let listen = [a.clone(), b.clone()];
+        let listen = [a.clone(), a.clone(), b.clone()];
         let second = sockets.bind(&listen, true).await.unwrap();
-        assert!(Arc::ptr_eq(&first[0].1.tcp, &second[0].1.tcp));
-        assert!(Arc::ptr_eq(&first[0].1.udp[0], &second[0].1.udp[0]));
+        let [old, new] = [&first[0].sockets, &second[0].sockets];
+        assert!(Arc::ptr_eq(&old.tcp, &new.tcp));
+        assert!(Arc::ptr_eq(&old.udp[0], &new.udp[0]));
+        let places: Vec<usize> = second.iter().map(|front| front.listener).collect();
+        assert_eq!(places, [0, 2], "each knows which entry it stands for");
 
         // `a` is let go of, and really closed once nobody serves on it.
-        let addr = second[1].0;
+        let addr = second[1].addr;
         sockets.keep_only(&[addr]);
         assert!(std::net::TcpListener::bind(&a).is_err(), "still in use");
         drop((first, second));
@@ -201,7 +216,8 @@ mod tests {
         assert!(sockets.bind(&listen, true).await.is_err());
         let found = sockets.bind(&listen, false).await.unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0.to_string(), listen[1]);
+        assert_eq!(found[0].addr.to_string(), listen[1]);
+        assert_eq!(found[0].listener, 1);
         assert!(
             sockets.bind(&listen[..1], false).await.is_err(),
             "none left"

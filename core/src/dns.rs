@@ -3,6 +3,8 @@
 //! DNS message toolkit built on the `domain` crate: parsing queries, building
 //! responses, and an owned record representation for the cache.
 
+use std::net::IpAddr;
+
 use domain::base::iana::{Class, Rcode, Rtype};
 use domain::base::message_builder::{AdditionalBuilder, AnswerBuilder, StaticCompressor};
 use domain::base::name::{FlattenInto, ToName};
@@ -449,6 +451,15 @@ fn section_owned(
     out
 }
 
+/// The addresses in the A and AAAA records among `records`.
+pub fn addresses(records: &[OwnedRecord]) -> impl Iterator<Item = IpAddr> + '_ {
+    records.iter().filter_map(|r| match r.data() {
+        AllRecordData::A(a) => Some(IpAddr::from(a.addr().octets())),
+        AllRecordData::Aaaa(a) => Some(IpAddr::V6(a.addr())),
+        _ => None,
+    })
+}
+
 /// Minimum TTL (seconds) across the given records, ignoring OPT. Returns None
 /// when there are no non-OPT records.
 pub fn min_ttl(records: &[OwnedRecord]) -> Option<u32> {
@@ -551,7 +562,7 @@ pub struct AddrAnswers<'a> {
     pub owner: &'a [u8],
     /// Addresses of the queried family only; anything else is skipped, which
     /// would silently shrink the answer.
-    pub ips: &'a [std::net::IpAddr],
+    pub ips: &'a [IpAddr],
     /// A or AAAA. Any other type belongs on the record path.
     pub qtype: Rtype,
     pub ttl: u32,
@@ -634,8 +645,8 @@ pub fn build_addr_response_into<Octs: domain::dep::octseq::Octets + ?Sized>(
         out.extend_from_slice(&data.ttl.to_be_bytes());
         out.extend_from_slice(&(rdlen as u16).to_be_bytes());
         match data.ips[i] {
-            std::net::IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
-            std::net::IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
+            IpAddr::V4(v4) => out.extend_from_slice(&v4.octets()),
+            IpAddr::V6(v6) => out.extend_from_slice(&v6.octets()),
         }
     }
     let mut counts = [n as u16, 0, 0];

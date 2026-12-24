@@ -1,29 +1,20 @@
 // Copyright (c) 2026, https://blog.03k.org. All rights reserved.
 
 mod app;
-mod cache;
 mod cli;
-mod conffile;
 mod config;
-mod dns;
+mod discovery;
 mod forcefall;
-mod handler;
 mod hook;
 mod ifdns;
-mod listen;
-mod local_resolver;
-mod log;
 mod plan;
-mod pplog;
 mod ready;
-mod remote;
-mod rng;
-mod server;
-mod sysinfo;
-mod upstream;
-mod util;
+mod routes;
 
 use std::process::ExitCode;
+
+use ppdns_core::log;
+use ppdns_core::program::Source as _;
 
 /// Version string, overridable at build time via the `MINI_PPDNS_VERSION` env
 /// var (the release workflow sets it to `kkkgo/ppdns:mini-ppdns <date> <hash>`).

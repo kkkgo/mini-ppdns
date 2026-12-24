@@ -12,14 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ppdns_core::cache::Cache;
+use ppdns_core::pplog::{Reporter, SEVERITY_INFO, SEVERITY_WARN};
+use ppdns_core::{descriptors, log};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
-use crate::cache::Cache;
 use crate::config::HookConfig;
-use crate::log;
-use crate::pplog::{Reporter, SEVERITY_INFO, SEVERITY_WARN};
 
 const HOOK_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const HOOK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -193,7 +193,7 @@ async fn run_shell(cmd_str: &str, timeout: Duration) -> Option<(i32, Vec<u8>)> {
     // SAFETY: the closure only calls `setrlimit`, which is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
-            crate::app::restore_child_fd_limit();
+            descriptors::restore_for_child();
             Ok(())
         });
     }
@@ -340,8 +340,9 @@ mod tests {
     /// takes over ends it, and one of two that overlap does so, not both.
     #[tokio::test]
     async fn an_outage_is_ended_once_by_whoever_monitors_then() {
-        let dir = crate::conffile::tests::Dir::new();
-        let told = dir.file("told", "");
+        let name = format!("mini-ppdns-hook-{}", std::process::id());
+        let told = std::env::temp_dir().join(name);
+        std::fs::write(&told, "").unwrap();
         let mut recovered = cfg("true");
         recovered.switch_main_exec = format!("echo up >> '{}'", told.display());
         let failed = Arc::new(AtomicBool::new(true));
@@ -359,7 +360,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(text(), "up\n");
+        let said = text();
+        std::fs::remove_file(&told).unwrap();
+        assert_eq!(said, "up\n");
         assert!(!failed.load(Ordering::Relaxed));
         stop.send(true).unwrap();
     }

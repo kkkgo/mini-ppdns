@@ -107,6 +107,7 @@ lite=yes
 # 手动指定hosts文件路径，用于本地记录解析（支持逗号分隔多个文件）
 # 支持正向（A/AAAA）和反向（PTR）查询，格式同 /etc/hosts
 # 不配置时自动尝试 /etc/hosts，支持热重载（每5秒检测文件变化）
+# 文件不是UTF-8编码也可以用（比如GBK的中文注释），只有含乱码的主机名会被跳过
 # hosts_file=
 [hosts]
 # 在配置文件中直接写入hosts记录，格式同 /etc/hosts
@@ -119,6 +120,7 @@ lite=yes
 # Hook功能通过定时执行外部命令检测主DNS状态,故障时自动切换至备用DNS，恢复后自动切回主DNS
 [hook]
 # 执行的命令,比如检测socks5代理是否可以访问网络
+# 最外层的一对双引号会去掉，命令里面自己的引号会原样保留
 exec="curl -o /dev/null -s -w %{http_code} --proxy socks5h://10.10.10.3:1080 http://www.google.com/generate_204"
 # 执行命令的退出状态码（exit status），比如0表示成功，不指定的时候则不检查状态码
 exit_code=0
@@ -188,6 +190,7 @@ exit 0
 或者写一个守护脚本加计划任务或者修改服务，此处提供了一个参考脚本：
 https://github.com/kkkgo/mini-ppdns/blob/main/mini-ppdns.sh  
 使用方法，把脚本上传到`/usr/sbin`重命名为`/usr/sbin/mini-ppdns.sh`加执行权限，`crontab -e`编辑计划任务：`* * * * * /usr/sbin/mini-ppdns.sh`即可。脚本启动之前检测是否已经存在mini-ppdns进程，如果存在就直接退出，因此可以直接让计划任务每分钟执行来作为守护。执行`mini-ppdns.sh restart`可以重载配置。如果是用`-config`启动的，修改配置文件后也可以执行`killall -HUP mini-ppdns`热重载：期间不中断解析，新配置有错误时继续使用原来的配置运行。
+- 查看运行情况：执行`killall -USR1 mini-ppdns`，日志里会打印主/备上游的查询和失败次数、熔断次数、两份缓存的命中率，以及因为同时查询太多而丢弃的数量。
 - 普通linux到这里已经弄完了，但一些linux安装过程中会自带DNS服务器导致占用监听端口，比如Ubuntu，可以禁用自带的DNS解析器：
 ```
 sudo systemctl stop systemd-resolved

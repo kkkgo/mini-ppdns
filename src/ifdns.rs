@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::util::v6_is_link_local;
+use ppdns_core::util::v6_is_link_local;
 
 /// Used for a `dns://` upstream when nothing usable was found.
 pub const DEFAULT_SERVERS: [IpAddr; 2] = [

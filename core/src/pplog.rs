@@ -12,7 +12,7 @@
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::AeadInOut;
@@ -24,6 +24,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::dns::OwnedRecord;
+use crate::sync::Mutex;
 
 const MAGIC0: u8 = 0x50; // 'P'
 const MAGIC1: u8 = 0x4C; // 'L'
@@ -168,17 +169,18 @@ impl Peer {
 
     /// The session id packets are sent under.
     pub fn session(&self) -> [u8; 8] {
-        self.latest.lock().unwrap().0
+        self.latest.lock().0
     }
 
     fn next_number(&self) -> ([u8; 8], u32) {
-        let mut latest = self.latest.lock().unwrap();
-        latest.1 = latest.1.wrapping_add(1);
-        if latest.1 == 0 {
+        let mut latest = self.latest.lock();
+        let next = match latest.1.checked_add(1) {
+            Some(number) => (latest.0, number),
             // Out of numbers: a fresh session id keeps the nonce unique.
-            *latest = (random8(), 1);
-        }
-        *latest
+            None => (random8(), 1),
+        };
+        *latest = next;
+        next
     }
 
     /// Seal one frame into `packet`, in place of what it held.
@@ -1036,8 +1038,8 @@ mod tests {
         let uuid = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
         let device = Peer::new("", uuid);
         let server = device.other_end();
-        *device.latest.lock().unwrap() = ([1, 2, 3, 4, 5, 6, 7, 8], 0);
-        *server.latest.lock().unwrap() = ([17, 18, 19, 20, 21, 22, 23, 24], 0);
+        *device.latest.lock() = ([1, 2, 3, 4, 5, 6, 7, 8], 0);
+        *server.latest.lock() = ([17, 18, 19, 20, 21, 22, 23, 24], 0);
 
         let event = encode::encode_event(SEVERITY_INFO, "hello", 1_700_000_000);
         let status = unhex(
@@ -1226,7 +1228,7 @@ mod tests {
     fn a_wrapped_sequence_starts_a_new_session() {
         let peer = Peer::new("", [1; 16]);
         let before = peer.session();
-        peer.latest.lock().unwrap().1 = u32::MAX - 1;
+        peer.latest.lock().1 = u32::MAX - 1;
         let mut packet = Vec::new();
         peer.seal(1, b"x", &mut packet).expect("sealed");
         assert_eq!(packet[6..14], before);
