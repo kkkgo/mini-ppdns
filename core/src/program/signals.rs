@@ -26,7 +26,8 @@ impl Signals {
     /// `reloadable`: whether there is a config file for SIGHUP to reload.
     pub fn new(reloadable: bool) -> Signals {
         // Asked before the signal is caught, which would hide the answer.
-        let attached = has_terminal() && !hangup_ignored();
+        // SIGHUP is ignored to begin with in a process started by `nohup`.
+        let attached = has_terminal() && on_hangup() != Some(libc::SIG_IGN);
         let on = |kind| signal(kind).ok();
         Signals {
             interrupt: on(SignalKind::interrupt()),
@@ -65,13 +66,12 @@ fn has_terminal() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
-/// Whether the process was started with SIGHUP ignored, as `nohup` does.
-fn hangup_ignored() -> bool {
+/// What SIGHUP does to the process at present.
+pub fn on_hangup() -> Option<libc::sighandler_t> {
     // SAFETY: without a new action to install, `sigaction` only writes the
     // current one into the struct it is handed.
     unsafe {
         let mut now: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0
-            && now.sa_sigaction == libc::SIG_IGN
+        (libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0).then_some(now.sa_sigaction)
     }
 }

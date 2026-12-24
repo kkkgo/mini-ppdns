@@ -175,11 +175,22 @@ fn bind_udp_shard(addr: SocketAddr, reuseport: bool) -> std::io::Result<UdpSocke
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    /// An address free for both protocols at the time of asking.
+    /// An address free for both protocols. Its port comes from below the range
+    /// the kernel hands out by itself, so that no other socket opened by the
+    /// time it is bound can have been given the same one, and from a stretch of
+    /// its own for each process running these tests.
     pub fn free() -> String {
-        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        tcp.local_addr().unwrap().to_string()
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let n = std::process::id() * 50 + NEXT.fetch_add(1, Ordering::Relaxed);
+            let addr = format!("127.0.0.1:{}", 20_000 + n % 12_000);
+            let tcp = std::net::TcpListener::bind(&addr);
+            if tcp.is_ok() && std::net::UdpSocket::bind(&addr).is_ok() {
+                return addr;
+            }
+        }
     }
 
     #[tokio::test]

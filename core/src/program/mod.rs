@@ -327,6 +327,9 @@ impl<P: Program> Supervisor<P> {
                 log::hl_value(after)
             ));
         }
+        // Before anything is served: a signal sent as soon as there are answers
+        // must not find its default effect still in place.
+        let signals = Signals::new(source.path().is_some());
         let (sender, events) = mpsc::unbounded_channel();
         let mut host = Host {
             program,
@@ -339,7 +342,7 @@ impl<P: Program> Supervisor<P> {
         };
         let current = host.start(plan, Arc::new(doc), None).await?;
         Ok(Supervisor {
-            signals: Signals::new(host.source.path().is_some()),
+            signals,
             host,
             current,
             trial: None,

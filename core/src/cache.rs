@@ -945,7 +945,8 @@ mod tests {
 
     #[test]
     fn the_cache_counts_what_it_is_asked_and_what_it_gives_up() {
-        let c = Cache::new(64); // one entry per shard
+        // Two entries per shard: room for both of these if they share one.
+        let c = Cache::new(128);
         let (here, gone) = (key("here", 1), key("gone", 1));
         c.store(here.clone(), msg(), 60);
         c.store(gone.clone(), msg(), 60);

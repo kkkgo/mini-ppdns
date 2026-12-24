@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use super::signals::on_hangup;
 use super::{Plan, Program, Source, Works};
 use crate::cache::Cache;
 use crate::conffile::Document;
@@ -90,6 +91,8 @@ impl Program for Runner {
         old: Option<&usize>,
         stopped: &watch::Receiver<bool>,
     ) -> Result<Works<Cache, usize>, String> {
+        // It is serving as soon as this returns, and may be told to reload.
+        assert_ne!(on_hangup(), Some(libc::SIG_DFL), "SIGHUP is not caught yet");
         let (running, mut stopped) = (self.running.clone(), stopped.clone());
         tokio::spawn(async move {
             let _ = stopped.wait_for(|stop| *stop).await;

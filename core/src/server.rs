@@ -32,6 +32,9 @@ const UDP_RECV_BUF: usize = 4096;
 /// of the loop: the buffer is replaced once the reply is sent.
 const UDP_REPLY_BUF_RETAIN: usize = 4 * UDP_RECV_BUF;
 const TCP_IDLE: Duration = Duration::from_secs(3);
+/// How long a connection stays open for queries on their way when its
+/// front-end stops.
+const TCP_LAST_CALL: Duration = Duration::from_millis(100);
 /// Cap on an accepted TCP query. Real queries are a few hundred bytes even
 /// with EDNS + TSIG; honoring the full 64 KiB a length prefix can claim would
 /// let a connection flood pin `Limits::tcp_conns` × 64 KiB of buffers.
@@ -298,9 +301,13 @@ where
     }
 }
 
-/// Serve one connection until it goes idle, closes, or `shutdown` flips. The
-/// last matters for a client that never pauses: its connection would otherwise
-/// go on being answered by a configuration that has been replaced.
+/// Serve one connection until it goes idle, closes, or `shutdown` flips.
+///
+/// Told to stop, it still answers what the client has sent by then, and waits
+/// for the first query if there has been none: most clients connect to ask a
+/// single one, and closing on them loses it. A client that never pauses gets
+/// [`TCP_PIPELINE`] more answers and no further, or its connection would go on
+/// being served by a configuration that has been replaced.
 async fn handle_tcp_conn<C: Store>(
     stream: TcpStream,
     from: Origin,
@@ -318,17 +325,28 @@ async fn handle_tcp_conn<C: Store>(
     // pauses while this many are outstanding: pipelining must not let one
     // connection spawn tasks without limit.
     let inflight = Arc::new(Semaphore::new(TCP_PIPELINE));
+    let mut asked = false;
+    // Queries taken in since the word to stop.
+    let mut late = 0;
     loop {
         let mut len_buf = [0u8; 2];
-        // Idle timeout closes lingering connections.
+        let stopped = async {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+            if !asked {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(TCP_LAST_CALL).await;
+        };
         let read = tokio::select! {
             biased;
-            _ = shutdown.wait_for(|stop| *stop) => break,
-            read = tokio::time::timeout(TCP_IDLE, rd.read_exact(&mut len_buf)) => read,
+            read = rd.read_exact(&mut len_buf) => read,
+            // Idle timeout closes lingering connections.
+            _ = tokio::time::timeout(TCP_IDLE, stopped) => break,
         };
-        match read {
-            Ok(Ok(_)) => {}
-            _ => break, // idle, EOF, or error
+        asked = true;
+        late += usize::from(*shutdown.borrow());
+        if read.is_err() || late > TCP_PIPELINE {
+            break; // EOF, an error, or enough
         }
         let len = u16::from_be_bytes(len_buf) as usize;
         if len == 0 || len > TCP_MAX_QUERY {
@@ -533,6 +551,52 @@ mod tests {
         assert_eq!(msg_id(&answer), 0x1111);
         assert!(read_msg(&mut s).await.is_none(), "closed");
         assert!(told.elapsed() < TCP_IDLE, "closed only for being idle");
+    }
+
+    /// The query of a client that has just connected is on its way when the
+    /// front-end is told to stop. It is answered all the same.
+    #[tokio::test]
+    async fn a_connection_is_not_closed_before_its_first_query() {
+        let nobody = vec!["udp://127.0.0.1:1".to_string()];
+        let (addr, stop) = serve_until_told(test_handler(nobody)).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let accepted = Duration::from_millis(50);
+        tokio::time::sleep(accepted).await;
+        stop.send(true).unwrap();
+        tokio::time::sleep(accepted).await;
+
+        send_query(&mut s, &query_bytes(0x4444, 28)).await;
+        let answer = read_msg(&mut s).await.expect("the query was lost");
+        assert_eq!(msg_id(&answer), 0x4444);
+        let answered = std::time::Instant::now();
+        assert!(read_msg(&mut s).await.is_none(), "closed");
+        assert!(answered.elapsed() < TCP_IDLE, "closed only for being idle");
+    }
+
+    /// Queries that have arrived by the time the front-end is told to stop are
+    /// answered, but a client that keeps them coming is not served forever.
+    #[tokio::test]
+    async fn a_stopped_connection_answers_only_so_many_more() {
+        for (sent, answered) in [(3, 3), (10 * TCP_PIPELINE, TCP_PIPELINE)] {
+            let nobody = vec!["udp://127.0.0.1:1".to_string()];
+            let (addr, stop) = serve_until_told(test_handler(nobody)).await;
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            send_query(&mut s, &query_bytes(0, 28)).await;
+            read_msg(&mut s).await.expect("the answer before the stop");
+
+            let mut burst = Vec::new();
+            for id in 1..=sent as u16 {
+                assert!(append_frame(&mut burst, &query_bytes(id, 28)));
+            }
+            // One runtime thread: the front-end sees both at once.
+            stop.send(true).unwrap();
+            assert_eq!(s.try_write(&burst).unwrap(), burst.len());
+            let mut got = 0;
+            while read_msg(&mut s).await.is_some() {
+                got += 1;
+            }
+            assert_eq!(got, answered, "of {sent}");
+        }
     }
 
     /// RFC 7766 §6.2.4: a client that half-closes after asking still gets its
