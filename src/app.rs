@@ -18,7 +18,7 @@ use ppdns_core::pplog::Peer;
 use ppdns_core::program::{self, Program, Supervisor, Works};
 use ppdns_core::route::Group;
 use ppdns_core::sysinfo::{
-    calculate_cache_size, calculate_fallback_cache_size, get_available_memory,
+    calculate_cache_size, calculate_fallback_cache_size, get_available_memory, limit_to_memory,
 };
 use ppdns_core::upstream::{Do53, Forwarder, MAX_UPSTREAMS};
 use ppdns_core::{descriptors, log};
@@ -35,6 +35,12 @@ use crate::routes::Routes;
 /// How many main queries may go on at a time after the fallback has answered
 /// their clients. An answer that arrives then still fills the cache.
 const MAX_LINGERING: usize = 64;
+
+/// Upper estimates, in bytes, of what a query costs while it waits for its
+/// upstreams, and of what each socket it holds adds. The kernel's part and what
+/// the allocator loses to rounding are included.
+const PER_QUERY: u64 = 8 << 10;
+const PER_SOCKET: u64 = 12 << 10;
 
 type Plan = program::Plan<Settings>;
 
@@ -93,7 +99,7 @@ async fn serve(source: Source, doc: Document, plan: Plan) -> Result<(), String> 
         log::hl_unit("MB")
     ));
     let app = App {
-        cache_cap: calculate_cache_size(avail),
+        available: avail,
         lingering: Arc::new(Semaphore::new(MAX_LINGERING)),
     };
     let supervisor = Supervisor::start(app, source, doc, plan).await?;
@@ -106,8 +112,9 @@ async fn serve(source: Source, doc: Document, plan: Plan) -> Result<(), String> 
 
 /// What outlives any one configuration.
 struct App {
-    /// Measured once: later on, the caches themselves would count as used.
-    cache_cap: usize,
+    /// Memory available at startup, in bytes, 0 for unknown. Measured once:
+    /// later on, the caches themselves would count as used.
+    available: u64,
     /// Shared, so that the main queries still under way for a configuration
     /// that was replaced count as well.
     lingering: Arc<Semaphore>,
@@ -268,11 +275,14 @@ impl Program for App {
         }
 
         let sockets = [&main, &fall].map(|g| g.upstreams.sockets_per_query());
-        let limits = descriptors::share_out(
-            descriptors::limit(),
-            sockets.iter().sum(),
-            MAX_LINGERING * sockets[0],
+        let per_query = sockets.iter().sum();
+        let lingering = MAX_LINGERING * sockets[0];
+        let limits = limit_to_memory(
+            descriptors::share_out(descriptors::limit(), per_query, lingering),
+            self.available,
+            PER_QUERY + PER_SOCKET * per_query as u64,
         );
+        descriptors::make_room(limits, per_query, lingering);
         let routes = Routes::new(&main, &fall, matcher, main_down.clone());
         Ok(Works {
             handler: Handler {
@@ -302,12 +312,13 @@ impl App {
     /// The two are kept apart (see [`Group::cache`]): that is what lets
     /// force_fall clients and a hook-down outage share entries safely.
     fn new_caches(&self) -> (Arc<Cache>, Arc<Cache>) {
-        let fall_cap = calculate_fallback_cache_size(self.cache_cap);
-        let cache = Arc::new(Cache::new(self.cache_cap));
+        let cap = calculate_cache_size(self.available);
+        let fall_cap = calculate_fallback_cache_size(cap);
+        let cache = Arc::new(Cache::new(cap));
         let fall_cache = Arc::new(Cache::new(fall_cap));
         log::info(&format!(
             "cache capacity {} entries / {} {} (fallback {} entries / {} {})",
-            log::hl_value(self.cache_cap),
+            log::hl_value(cap),
             log::hl_value(cache.byte_budget() / 1024 / 1024),
             log::hl_unit("MB"),
             log::hl_value(fall_cap),
@@ -376,6 +387,8 @@ fn local_resolver(cfg: &Config) -> Option<Arc<PtrResolver>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ppdns_core::program::Source as _;
+    use ppdns_core::server::Limits;
     use ppdns_core::settings::Hosts;
 
     #[test]
@@ -396,6 +409,47 @@ mod tests {
                 "{ms}ms: the main must last as long as the client is willing to wait"
             );
         }
+    }
+
+    /// Memory bounds what is taken on, and a query costs more of it the more
+    /// upstreams it is put to.
+    #[tokio::test]
+    async fn a_small_machine_takes_on_less() {
+        // Or descriptors may be what is scarce.
+        descriptors::raise_limit();
+        let start = |available: u64, dns: &'static str| async move {
+            let args = ["-dns", dns, "-fall", "192.0.2.9"].map(String::from);
+            let source = Source::new(crate::cli::parse(args).unwrap());
+            let plan = source.plan(&source.read().unwrap()).unwrap();
+            let lingering = Arc::new(Semaphore::new(MAX_LINGERING));
+            let mut app = App {
+                available,
+                lingering,
+            };
+            let (_stop, stopped) = watch::channel(false);
+            app.start(plan.own, None, None, &stopped).await.unwrap()
+        };
+        let limits = |udp, tcp, tcp_conns| Limits {
+            udp,
+            tcp,
+            tcp_conns,
+        };
+        let one = start(40 << 20, "192.0.2.1").await;
+        assert_eq!(one.limits, limits(160, 80, 160));
+        let three = start(40 << 20, "192.0.2.1,192.0.2.2,192.0.2.3").await;
+        assert_eq!(three.limits, limits(91, 45, 160));
+        let unknown = start(0, "192.0.2.1").await;
+        let all = descriptors::share_out(descriptors::limit(), 2, MAX_LINGERING);
+        assert_eq!(unknown.limits, all);
+        // The kernel's table is large enough for that before it is served.
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let entries = status.lines().find_map(|l| l.strip_prefix("FDSize:"));
+        let entries: usize = entries.unwrap().trim().parse().unwrap();
+        assert!(entries >= (all.udp + all.tcp) * 2, "{entries} for {all:?}");
+        // The caches go by the same figure.
+        let budget = |w: &Works<Cache, State>| w.state.cache.byte_budget();
+        assert!((7 << 20..=8 << 20).contains(&budget(&one)));
+        assert!(budget(&unknown) > 100 << 20);
     }
 
     #[test]

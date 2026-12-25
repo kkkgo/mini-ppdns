@@ -11,6 +11,14 @@ on:
 permissions:
   contents: write
 
+env:
+  # Builds the standard library for MIPS. Pinned: the std of nightly-2026-10-20
+  # and later is built with libc 0.2.191, whose socket constants are wrong on
+  # mips64, so that every outgoing TCP connection fails there (rust-lang/libc#5651)
+  # while UDP works. Before moving to a later date, make sure that
+  # library/Cargo.lock in rust-lang/rust has libc 0.2.192 or newer.
+  MIPS_NIGHTLY: nightly-2026-10-15
+
 jobs:
   test:
     name: Test
@@ -44,8 +52,9 @@ jobs:
           # FPU-less concern).
           - { target: riscv64gc-unknown-linux-gnu,      uname_m: riscv64,  buildstd: false }
           # MIPS targets are Rust tier 3 (no prebuilt std) → nightly + build-std.
-          # Soft-float is applied via .cargo/config.toml (matches Go's
-          # GOMIPS=softfloat); build-std recompiles std with the same ABI.
+          # Soft-float (matches Go's GOMIPS=softfloat) and static linking are
+          # applied via .cargo/config.toml; build-std recompiles std with the
+          # same ABI.
           - { target: mips-unknown-linux-musl,          uname_m: mips,     buildstd: true }
           - { target: mipsel-unknown-linux-musl,        uname_m: mipsel,   buildstd: true }
           - { target: mips64-unknown-linux-muslabi64,   uname_m: mips64,   buildstd: true }
@@ -68,7 +77,7 @@ jobs:
       - name: Install Rust toolchain
         run: |
           if [ "${{ matrix.buildstd }}" = "true" ]; then
-            rustup toolchain install nightly --profile minimal --component rust-src
+            rustup toolchain install "$MIPS_NIGHTLY" --profile minimal --component rust-src
           else
             rustup toolchain install stable --profile minimal
           fi
@@ -81,7 +90,7 @@ jobs:
       - name: Build
         run: |
           if [ "${{ matrix.buildstd }}" = "true" ]; then
-            cross +nightly build --release --target ${{ matrix.target }} \
+            cross "+$MIPS_NIGHTLY" build --release --target ${{ matrix.target }} \
               -Z build-std=std,panic_abort
           else
             cross build --release --target ${{ matrix.target }}

@@ -10,6 +10,7 @@
 //! for the keys) and Nonce = `SessionID(8) ++ SeqNum(4 BE)`. What is sent here
 //! is one frame per packet; the type of a query entry is its level.
 
+use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
@@ -22,9 +23,11 @@ use domain::base::rdata::ComposeRecordData;
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::dns::OwnedRecord;
 use crate::sync::Mutex;
+use crate::{rng, zone};
 
 const MAGIC0: u8 = 0x50; // 'P'
 const MAGIC1: u8 = 0x4C; // 'L'
@@ -42,6 +45,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(100);
 /// Least spacing between attempts to reach a collector that cannot be reached:
 /// each may cost a name lookup, and entries keep arriving meanwhile.
 const RECONNECT_GAP: Duration = Duration::from_secs(10);
+/// How long to go on with a socket nothing is wrong with. The lookup that comes
+/// with a new one may be answered by this very process, and so be in the logs.
+const RENEW_EVERY: Duration = Duration::from_secs(300);
 pub const SEVERITY_INFO: u8 = 1;
 pub const SEVERITY_WARN: u8 = 2;
 
@@ -116,7 +122,7 @@ pub struct Peer {
     down: Key,
     /// Session id, and number of the latest packet in it. Both together are a
     /// packet's nonce, so no pair may be used twice.
-    latest: Mutex<([u8; 8], u32)>,
+    latest: Mutex<Option<([u8; 8], u32)>>,
 }
 
 #[derive(Clone)]
@@ -163,29 +169,28 @@ impl Peer {
             uuid,
             up: Key::derive(b"", &uuid),
             down: Key::derive(b"pplog-down", &uuid),
-            latest: Mutex::new((random8(), 0)),
+            latest: Mutex::new(None),
         }
     }
 
-    /// The session id packets are sent under.
-    pub fn session(&self) -> [u8; 8] {
-        self.latest.lock().0
+    /// The session id packets are sent under, from the first one on.
+    pub fn session(&self) -> Option<[u8; 8]> {
+        self.latest.lock().map(|(session, _)| session)
     }
 
-    fn next_number(&self) -> ([u8; 8], u32) {
+    fn next_number(&self) -> Option<([u8; 8], u32)> {
         let mut latest = self.latest.lock();
-        let next = match latest.1.checked_add(1) {
-            Some(number) => (latest.0, number),
-            // Out of numbers: a fresh session id keeps the nonce unique.
-            None => (random8(), 1),
-        };
-        *latest = next;
-        next
+        let next = latest.and_then(|(session, number)| Some((session, number.checked_add(1)?)));
+        // The first one, or out of numbers: a fresh session id keeps the nonce
+        // unique, but only if it is a random one.
+        *latest = next.or_else(|| Some((rng::secure()?, 1)));
+        *latest
     }
 
-    /// Seal one frame into `packet`, in place of what it held.
+    /// Seal one frame into `packet`, in place of what it held. `None` if that
+    /// is not possible, as before there are [random numbers](rng::secure).
     pub fn seal(&self, kind: u8, body: &[u8], packet: &mut Vec<u8>) -> Option<()> {
-        let (session, seq) = self.next_number();
+        let (session, seq) = self.next_number()?;
         packet.clear();
         packet.extend_from_slice(&[MAGIC0, MAGIC1]);
         packet.extend_from_slice(&self.up.hint);
@@ -229,14 +234,13 @@ impl Peer {
     /// Connect a socket to the server. A name standing for several addresses
     /// is tried from its `nth` on, so a caller that hears nothing back can
     /// move past one that accepts packets and drops them.
-    pub async fn connect(&self, nth: usize) -> std::io::Result<UdpSocket> {
-        let found = tokio::net::lookup_host(self.server.as_str()).await?;
-        let mut addrs: Vec<_> = found.collect();
+    pub async fn connect(&self, nth: usize) -> io::Result<UdpSocket> {
+        let mut addrs = zone::lookup(&self.server).await?;
         if !addrs.is_empty() {
             let first = nth % addrs.len();
             addrs.rotate_left(first);
         }
-        let mut failed = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let mut failed = io::Error::from(io::ErrorKind::NotFound);
         for addr in addrs {
             let any = if addr.is_ipv6() {
                 "[::]:0"
@@ -263,43 +267,68 @@ impl Peer {
             uuid: self.uuid,
             up: self.down.clone(),
             down: self.up.clone(),
-            latest: Mutex::new((random8(), 0)),
+            latest: Mutex::new(None),
         }
     }
 }
 
-/// The sender task's socket. It is connected when there is something to send,
-/// not at startup, and again after it fails: the network may come up after
-/// this process does, and a redialed uplink strands a connected socket on an
-/// address the host no longer has.
+/// The sender task's socket. It is opened when there is something to send, not
+/// at startup: the network may come up after this process does. And it is
+/// replaced from time to time. A redialed uplink strands a socket on an address
+/// the host no longer has, and the server's name may stand for another address
+/// by now, without anything being said against the one it had.
 struct Link {
     peer: Arc<Peer>,
     sock: Option<UdpSocket>,
-    /// When the last attempt to connect failed.
-    failed: Option<Instant>,
+    /// The attempt to get another socket, while there is one.
+    dial: Option<JoinHandle<io::Result<UdpSocket>>>,
+    /// When the last attempt ended.
+    dialed: Option<Instant>,
+    /// Whether nobody was listening at the other end of `sock`.
+    refused: bool,
+    /// Whether the log says that the server cannot be reached.
+    warned: bool,
 }
 
 impl Link {
+    fn new(peer: Arc<Peer>) -> Link {
+        Link {
+            peer,
+            sock: None,
+            dial: None,
+            dialed: None,
+            refused: false,
+            warned: false,
+        }
+    }
+
     async fn socket(&mut self) -> Option<&UdpSocket> {
-        if self.sock.is_none() {
-            if self.failed.is_some_and(|at| at.elapsed() < RECONNECT_GAP) {
-                return None;
-            }
-            match self.peer.connect(0).await {
+        let good = self.sock.is_some() && !self.refused;
+        let gap = if good { RENEW_EVERY } else { RECONNECT_GAP };
+        if self.dial.is_none() && self.dialed.is_none_or(|at| at.elapsed() >= gap) {
+            let peer = self.peer.clone();
+            self.dial = Some(tokio::spawn(async move { peer.connect(0).await }));
+        }
+        // Looking up a name can take many seconds, in which the queue would
+        // fill up. So that is only waited for if there is no socket at all.
+        let none = self.sock.is_none();
+        if let Some(dial) = self.dial.take_if(|dial| none || dial.is_finished()) {
+            match dial.await.unwrap_or_else(|e| Err(e.into())) {
                 Ok(sock) => {
                     self.sock = Some(sock);
-                    self.failed = None;
+                    self.refused = false;
+                    self.warned = false;
                 }
-                Err(e) => {
-                    if self.failed.is_none() {
-                        crate::log::warn(&format!(
-                            "pplog: cannot reach {}, will keep trying: {e}",
-                            self.peer.server
-                        ));
-                    }
-                    self.failed = Some(Instant::now());
+                Err(e) if none && !self.warned => {
+                    crate::log::warn(&format!(
+                        "pplog: cannot reach {}, will keep trying: {e}",
+                        self.peer.server
+                    ));
+                    self.warned = true;
                 }
+                Err(_) => {}
             }
+            self.dialed = Some(Instant::now());
         }
         self.sock.as_ref()
     }
@@ -309,12 +338,12 @@ impl Link {
             return;
         };
         let sent = tokio::time::timeout(WRITE_TIMEOUT, sock.send(packet)).await;
-        // A refusal is the collector's answer to an earlier packet: it is down,
-        // and the socket is as good as any other for when it is back.
-        if let Ok(Err(e)) = sent {
-            if e.kind() != std::io::ErrorKind::ConnectionRefused {
-                self.sock = None;
-            }
+        match sent {
+            // The collector's answer to an earlier packet: it is down, or
+            // somewhere else. Until that is clear this socket will do.
+            Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => self.refused = true,
+            Ok(Err(_)) => self.sock = None,
+            _ => {}
         }
     }
 }
@@ -339,11 +368,7 @@ impl Reporter {
     /// what is already queued.
     pub fn new(peer: Arc<Peer>, level: u8, heartbeat_secs: i64) -> Arc<Reporter> {
         let (tx, mut rx) = mpsc::channel::<Outgoing>(CHANNEL_SIZE);
-        let mut link = Link {
-            peer,
-            sock: None,
-            failed: None,
-        };
+        let mut link = Link::new(peer);
         tokio::spawn(async move {
             // One buffer for every packet, so sending one allocates nothing.
             let mut packet = Vec::with_capacity(MAX_PACKET_SIZE);
@@ -438,12 +463,6 @@ async fn heartbeat_loop(reporter: Weak<Reporter>, interval: Duration) {
         };
         reporter.heartbeat();
     }
-}
-
-fn random8() -> [u8; 8] {
-    let mut b = [0u8; 8];
-    getrandom::fill(&mut b).expect("getrandom");
-    b
 }
 
 fn now_secs() -> u32 {
@@ -966,7 +985,7 @@ mod tests {
             );
             assert_eq!(&pkt[..2], &[MAGIC0, MAGIC1]);
             assert_eq!(&pkt[2..6], &hash[..4], "key hint");
-            assert_eq!(pkt[6..14], peer.session(), "session id");
+            assert_eq!(pkt[6..14], peer.session().unwrap(), "session id");
             let header = &pkt[..HEADER_SIZE];
             let mut nonce = [0u8; 12];
             nonce.copy_from_slice(&pkt[6..18]);
@@ -1038,8 +1057,8 @@ mod tests {
         let uuid = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
         let device = Peer::new("", uuid);
         let server = device.other_end();
-        *device.latest.lock() = ([1, 2, 3, 4, 5, 6, 7, 8], 0);
-        *server.latest.lock() = ([17, 18, 19, 20, 21, 22, 23, 24], 0);
+        *device.latest.lock() = Some(([1, 2, 3, 4, 5, 6, 7, 8], 0));
+        *server.latest.lock() = Some(([17, 18, 19, 20, 21, 22, 23, 24], 0));
 
         let event = encode::encode_event(SEVERITY_INFO, "hello", 1_700_000_000);
         let status = unhex(
@@ -1111,6 +1130,73 @@ mod tests {
             "no room for a header"
         );
         assert_eq!(frames(&[9, 0xff, 0xff, 1]), []);
+    }
+
+    /// A collector, and a peer that has it for a server.
+    async fn collector() -> (UdpSocket, Arc<Peer>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap().to_string();
+        (sock, Arc::new(Peer::new(&addr, [9; 16])))
+    }
+
+    /// Whether anything has come in at `sock`, which is taken out of it.
+    fn heard(sock: &UdpSocket) -> bool {
+        let mut any = false;
+        while sock.try_recv_from(&mut [0; 9]).is_ok() {
+            any = true;
+        }
+        any
+    }
+
+    /// Send through `link` until `sock` hears of it; `false` if it never does.
+    async fn reaches(link: &mut Link, sock: &UdpSocket) -> bool {
+        for _ in 0..50 {
+            link.send(b"packet").await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if heard(sock) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Another peer in the link stands in for a name that has come to stand for
+    /// another address.
+    #[tokio::test]
+    async fn a_collector_that_has_moved_is_found_again() {
+        let (first, peer) = collector().await;
+        let (second, moved) = collector().await;
+        let mut link = Link::new(peer);
+        assert!(reaches(&mut link, &first).await);
+        link.peer = moved.clone();
+        assert!(!reaches(&mut link, &second).await, "looked up every time");
+        assert!(heard(&first), "it is still the one to send to");
+        *link.dialed.as_mut().unwrap() -= RENEW_EVERY;
+        assert!(reaches(&mut link, &second).await);
+
+        // Told that nobody is there, it does not wait that long.
+        drop(second);
+        let (third, moved) = collector().await;
+        link.peer = moved;
+        assert!(!reaches(&mut link, &third).await, "but not at once either");
+        *link.dialed.as_mut().unwrap() -= RECONNECT_GAP;
+        assert!(reaches(&mut link, &third).await);
+    }
+
+    #[tokio::test]
+    async fn a_collector_is_kept_while_its_name_cannot_be_looked_up() {
+        let (sock, peer) = collector().await;
+        let mut link = Link::new(peer);
+        assert!(reaches(&mut link, &sock).await);
+        link.peer = Arc::new(Peer::new("no port", [9; 16]));
+        for _ in 0..3 {
+            *link.dialed.as_mut().unwrap() -= RENEW_EVERY;
+            assert!(reaches(&mut link, &sock).await);
+        }
+        // Nor does anything wait for a lookup that does not come to an end.
+        link.dial = Some(tokio::spawn(std::future::pending()));
+        let sent = tokio::time::timeout(Duration::from_secs(5), reaches(&mut link, &sock));
+        assert!(sent.await.expect("the lookup is in the way"));
     }
 
     #[tokio::test]
@@ -1227,8 +1313,9 @@ mod tests {
     #[test]
     fn a_wrapped_sequence_starts_a_new_session() {
         let peer = Peer::new("", [1; 16]);
-        let before = peer.session();
-        peer.latest.lock().1 = u32::MAX - 1;
+        assert_eq!(peer.session(), None);
+        let before = rng::secure().unwrap();
+        *peer.latest.lock() = Some((before, u32::MAX - 1));
         let mut packet = Vec::new();
         peer.seal(1, b"x", &mut packet).expect("sealed");
         assert_eq!(packet[6..14], before);
@@ -1237,6 +1324,6 @@ mod tests {
         peer.seal(1, b"x", &mut packet).expect("sealed");
         assert_eq!(packet[14..18], 1u32.to_be_bytes(), "seq restarts at 1");
         assert_ne!(packet[6..14], before, "with a fresh session id");
-        assert_eq!(packet[6..14], peer.session());
+        assert_eq!(packet[6..14], peer.session().unwrap());
     }
 }

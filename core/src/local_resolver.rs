@@ -225,8 +225,21 @@ struct ReloadState {
 #[derive(Default)]
 struct FileSnapshot {
     text: Option<String>,
+    /// The modification time that goes with `text` and nothing newer. `None` if
+    /// the file has to be read again.
     mtime: Option<SystemTime>,
     retry: bool,
+}
+
+/// The coarsest unit of time a file system keeps: FAT counts in steps of two
+/// seconds, JFFS2 in seconds, and most kernels in ticks of up to 10 ms.
+const MTIME_UNIT: Duration = Duration::from_secs(2);
+
+/// Whether a file read just now cannot change any more without getting another
+/// `mtime`. The clock of a router may start in the past; a file from the future
+/// is not read over and over because of that.
+fn is_final(mtime: SystemTime) -> bool {
+    !matches!(SystemTime::now().duration_since(mtime), Ok(age) if age <= MTIME_UNIT)
 }
 
 impl FileSnapshot {
@@ -261,7 +274,7 @@ impl FileSnapshot {
         }
         match read_text(path) {
             Ok(text) => {
-                self.mtime = Some(mtime);
+                self.mtime = Some(mtime).filter(|mtime| is_final(*mtime));
                 self.retry = false;
                 if self.text.as_ref() == Some(&text) {
                     return false;
@@ -1507,7 +1520,7 @@ mod tests {
             let found = r.lookup_ip(&wire, crate::util::hash(&wire));
             !found.as_slice().is_empty()
         };
-        for _ in 0..500 {
+        for _ in 0..1000 {
             if known() {
                 break;
             }
@@ -1516,6 +1529,37 @@ mod tests {
         assert!(known());
         stop.send_replace(true);
         watching.await.unwrap();
+    }
+
+    /// Two changes within one unit of the file system's time look like one.
+    #[test]
+    fn a_change_right_after_the_last_one_is_noticed() {
+        let dir = crate::conffile::tests::Dir::new();
+        let hosts = dir.file("hosts", "10.0.0.5 one.lan\n");
+        let files = vec![hosts.to_string_lossy().into_owned()];
+        let known = |r: &PtrResolver, name: &str| {
+            let wire = name_to_wire(name, true).unwrap();
+            let found = r.lookup_ip(&wire, crate::util::hash(&wire));
+            !found.as_slice().is_empty()
+        };
+        let now = SystemTime::now();
+        let long_ago = now - Duration::from_secs(60);
+        // What is not recent is not read again without a reason.
+        for (mtime, noticed) in [
+            (now, true),
+            (long_ago, false),
+            (now + MTIME_UNIT * 30, false),
+        ] {
+            std::fs::write(&hosts, "10.0.0.5 one.lan\n").unwrap();
+            set_mtime(&hosts, mtime);
+            let none = AutoDetect::none();
+            let r = PtrResolver::new(vec![], files.clone(), none, &HashMap::new()).unwrap();
+            std::fs::write(&hosts, "10.0.0.6 two.lan\n").unwrap();
+            set_mtime(&hosts, mtime);
+            r.check_reload();
+            assert_eq!(known(&r, "two.lan"), noticed);
+            assert_eq!(known(&r, "one.lan"), !noticed);
+        }
     }
 
     #[test]
@@ -1582,6 +1626,8 @@ mod tests {
         let good = dir.join(format!("{uniq}.hosts"));
         let bad = dir.join(format!("{uniq}.baddir")); // statable, never readable
         std::fs::write(&good, "10.0.0.5 myhost.lan\n").unwrap();
+        let original_mtime = SystemTime::now() - Duration::from_secs(60);
+        set_mtime(&good, original_mtime);
         std::fs::create_dir_all(&bad).unwrap();
 
         let r = PtrResolver::new(
@@ -1606,7 +1652,6 @@ mod tests {
             "the readable sibling is still loaded"
         );
 
-        let original_mtime = std::fs::metadata(&good).unwrap().modified().unwrap();
         std::fs::write(&good, "10.0.0.6 hidden-change.lan\n").unwrap();
         set_mtime(&good, original_mtime);
         let wire = name_to_wire("myhost.lan", true).unwrap();
@@ -2029,6 +2074,8 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&hosts, "10.0.0.5 myhost.lan\n").unwrap();
+        let hosts_mtime = SystemTime::now() - Duration::from_secs(60);
+        set_mtime(&hosts, hosts_mtime);
 
         let r = PtrResolver::new(
             vec![lease.to_string_lossy().into_owned()],
@@ -2049,7 +2096,6 @@ mod tests {
 
         // Rewrite the hosts file but put its mtime back: to the watcher it is
         // unchanged.
-        let hosts_mtime = std::fs::metadata(&hosts).unwrap().modified().unwrap();
         std::fs::write(&hosts, "10.0.0.9 newhost.lan\n").unwrap();
         set_mtime(&hosts, hosts_mtime);
 

@@ -7,9 +7,10 @@ rust-version = "1.87"
 license = "GPL-3.0"
 
 [workspace.dependencies]
-chacha20poly1305 = "0.11.0"
-domain = "0.12.1"
-if-addrs = "0.13"
+# Both without what waits for the kernel's entropy, see core/src/rng.rs.
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+domain = { version = "0.12.1", default-features = false, features = ["std"] }
+if-addrs = { version = "0.13", features = ["link-local"] }
 libc = "0.2.186"
 sha2 = "0.11.0"
 tokio = { version = "1.52.3", features = ["rt", "net", "time", "sync", "macros", "io-util"] }

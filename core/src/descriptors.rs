@@ -15,9 +15,9 @@ const MAX_UDP: usize = 4096;
 const MAX_TCP: usize = 1024;
 const MAX_TCP_CONNS: usize = 2048;
 // Floors, so a tiny limit still leaves the program usable.
-const MIN_UDP: usize = 64;
-const MIN_TCP: usize = 16;
-const MIN_TCP_CONNS: usize = 32;
+pub(crate) const MIN_UDP: usize = 64;
+pub(crate) const MIN_TCP: usize = 16;
+pub(crate) const MIN_TCP_CONNS: usize = 32;
 /// Set aside for the listen sockets, the idle connections of the upstreams and
 /// whatever else the process holds open.
 const RESERVE: usize = 320;
@@ -115,6 +115,39 @@ pub fn share_out(limit: Option<usize>, per_query: usize, lingering: usize) -> Li
     }
 }
 
+/// The most descriptors that can be in use at once under `limits`, in a process
+/// that may have `limit` of them. The rest is as for [`share_out`].
+fn most(limit: Option<usize>, limits: Limits, per_query: usize, lingering: usize) -> usize {
+    let all = (limits.udp + limits.tcp) * per_query + limits.tcp_conns + lingering + RESERVE;
+    all.min(limit.unwrap_or(usize::MAX))
+}
+
+/// Grow the kernel's descriptor table of this process to all that can be in use
+/// at once under `limits`, the rest being as for [`share_out`]. Call it before
+/// they apply. Costs a pointer for each descriptor, in kernel memory.
+///
+/// The table starts with an entry for each bit of a `long` and is replaced by a
+/// larger one by the call that runs out of it. Where threads share it, that
+/// call waits for an RCU grace period, which takes milliseconds, and every
+/// other that needs a descriptor waits with it. Left to the first burst of
+/// queries, this gets all workers stuck in `socket`: nobody reads what the
+/// clients send, and the receive buffers overflow.
+pub fn make_room(limits: Limits, per_query: usize, lingering: usize) {
+    // `F_DUPFD` refuses to look for one beyond the process's limit.
+    let last = most(limit(), limits, per_query, lingering).saturating_sub(1);
+    let Ok(last) = libc::c_int::try_from(last) else {
+        return;
+    };
+    // SAFETY: neither call takes a pointer, and the only descriptor closed is
+    // the one just made. Without it, the table grows when it has to.
+    unsafe {
+        let fd = libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, last);
+        if fd >= 0 {
+            libc::close(fd);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,7 +176,7 @@ mod tests {
             for per_query in 2..=6 {
                 for lingering in [64, 128, 192] {
                     let c = share_out(Some(limit), per_query, lingering);
-                    let peak = (c.udp + c.tcp) * per_query + c.tcp_conns + lingering + RESERVE;
+                    let peak = most(None, c, per_query, lingering);
                     let floors = MIN_UDP * per_query >= c.udp * per_query;
                     assert!(peak <= limit || floors, "{c:?} overruns {limit}");
                     assert!(
@@ -157,7 +190,7 @@ mod tests {
         }
         // A common default limit, with two groups of one upstream each.
         let c = share_out(Some(1024), 2, 64);
-        assert!((c.udp + c.tcp) * 2 + c.tcp_conns + 64 + RESERVE <= 1024);
+        assert!(most(None, c, 2, 64) <= 1024);
         assert!((MIN_UDP + 1..MAX_UDP).contains(&c.udp), "scaled down");
     }
 
@@ -179,6 +212,28 @@ mod tests {
             assert!(c.udp >= prev.udp && c.tcp >= prev.tcp && c.tcp_conns >= prev.tcp_conns);
             prev = c;
         }
+    }
+
+    /// No descriptor in use under the limits makes the kernel's table grow.
+    #[test]
+    fn there_is_room_for_everything_at_once() {
+        raise_limit();
+        let entries = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let size = status.lines().find_map(|l| l.strip_prefix("FDSize:"));
+            size.unwrap().trim().parse::<usize>().unwrap()
+        };
+        let limits = share_out(limit().map(|all| all.min(4096)), 2, 64);
+        let wanted = most(limit(), limits, 2, 64);
+        make_room(limits, 2, 64);
+        assert!(entries() >= wanted, "{} of {wanted}", entries());
+        // SAFETY: only asks whether the descriptor is open.
+        let left = unsafe { libc::fcntl(wanted as libc::c_int - 1, libc::F_GETFD) };
+        assert_eq!(left, -1, "nothing stays open for it");
+        // The floors may add up to more than the process can have.
+        let few = share_out(Some(600), 2, 64);
+        assert!(most(None, few, 2, 64) > 600);
+        assert_eq!(most(Some(600), few, 2, 64), 600);
     }
 
     #[test]

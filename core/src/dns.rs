@@ -470,6 +470,18 @@ pub fn min_ttl(records: &[OwnedRecord]) -> Option<u32> {
         .min()
 }
 
+/// Whether the answer to a question for `qtype` is a "no": there is no such
+/// name, or it has no such record. With aliases in `answers` that is said of
+/// the name they lead to.
+pub fn found_nothing(rcode: Rcode, answers: &[OwnedRecord], qtype: Rtype) -> bool {
+    let wanted = |r: &OwnedRecord| qtype == Rtype::ANY || r.rtype() == qtype;
+    match rcode {
+        Rcode::NXDOMAIN => true,
+        Rcode::NOERROR => !answers.iter().any(wanted),
+        _ => false,
+    }
+}
+
 /// How long RFC 2308 §5 allows a negative answer to be cached: the smaller of
 /// the SOA record's own TTL and the MINIMUM field of its rdata. `None` when
 /// the authority section carries no SOA, which is an answer that cannot be
@@ -1072,16 +1084,13 @@ fn push_record<T: Composer, B: domain::base::message_builder::RecordSectionBuild
     builder.push((r.owner(), r.class(), Ttl::from_secs(ttl), r.data()))
 }
 
-/// Build a normalized upstream query: fresh random ID, RD set, EDNS0 OPT with
-/// our advertised UDP size. DO is never set, so upstreams don't bulk the
-/// response up with DNSSEC records we would strip anyway (see [`ClientEdns`]).
+/// Build a normalized upstream query: RD set, EDNS0 OPT with our advertised UDP
+/// size. The transaction ID is 0: `Forwarder::exec` draws one for each upstream
+/// it asks. DO is never set, so upstreams don't bulk the response up with DNSSEC
+/// records we would strip anyway (see [`ClientEdns`]).
 pub fn build_upstream_query(q: &QueryInfo) -> Vec<u8> {
     let mut builder = MessageBuilder::new_vec();
-    {
-        let h = builder.header_mut();
-        h.set_rd(true);
-        h.set_random_id();
-    }
+    builder.header_mut().set_rd(true);
     let mut question = builder.question();
     let _ = question.push((q.qname(), q.qtype, q.qclass));
     let mut add = question.additional();

@@ -9,13 +9,14 @@ use ppdns_core::conffile::Document;
 use ppdns_core::ini::items;
 use ppdns_core::program::{self, Plan};
 use ppdns_core::upstream::Do53;
+use ppdns_core::zone::valid_ifname;
 use ppdns_core::{sysinfo, util};
 
 use crate::cli::RawArgs;
 use crate::config::{parse_ini, Config, LOCKED};
 use crate::discovery::{Target, UpstreamSpec};
 use crate::forcefall::{self, ForceFallMatcher};
-use crate::ifdns::{self, Selector};
+use crate::ifdns::Selector;
 
 /// What the process was started with. Every configuration it runs is the
 /// config file as it reads at the time, merged with the same command line.
@@ -73,7 +74,6 @@ impl program::Source for Source {
         }
         Ok(Plan {
             listen: resolve_listen(&cfg),
-            listen_all: !cfg.listen.is_empty(),
             peer: cfg.pplog.peer(&mut warnings),
             remote_config: cfg.pplog.remote_config,
             warnings,
@@ -218,7 +218,7 @@ fn parse_spec(entry: &str) -> Result<UpstreamSpec, String> {
         None => (None, entry),
         Some((dev, target)) => {
             let dev = dev.trim();
-            if !ifdns::valid_ifname(dev) {
+            if !valid_ifname(dev) {
                 return Err(format!("{entry:?}: {dev:?} is not a valid interface name"));
             }
             let target = target.trim();
@@ -241,27 +241,19 @@ fn parse_spec(entry: &str) -> Result<UpstreamSpec, String> {
 
 /// `out` has to be a name `SO_BINDTODEVICE` can take (or empty, for unset).
 fn check_out(out: &str) -> Result<(), String> {
-    if !out.is_empty() && !ifdns::valid_ifname(out) {
+    if !out.is_empty() && !valid_ifname(out) {
         return Err(format!("Error: out={out:?} is not a valid interface name"));
     }
     Ok(())
 }
 
+/// Without a `listen` it is every private address of this host.
 fn resolve_listen(cfg: &Config) -> Vec<String> {
     if cfg.listen.is_empty() {
-        return sysinfo::get_private_ips();
+        return vec!["[::]:53".to_string()];
     }
-    let mut expanded = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for a in &cfg.listen {
-        let a = sysinfo::ensure_listen_port(a);
-        for e in sysinfo::expand_wildcard_listen(&a) {
-            if seen.insert(e.clone()) {
-                expanded.push(e);
-            }
-        }
-    }
-    expanded
+    let listen = cfg.listen.iter();
+    listen.map(|a| sysinfo::ensure_listen_port(a)).collect()
 }
 
 fn build_force_fall(cfg: &Config) -> Result<ForceFallMatcher, String> {

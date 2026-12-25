@@ -1,10 +1,97 @@
 // Copyright (c) 2026, https://blog.03k.org. All rights reserved.
 
-//! A tiny, fast, per-thread non-cryptographic PRNG (wyrand). Used for upstream
-//! selection shuffling and cache eviction — never for anything security-
-//! sensitive. Thread-local state keeps it lock-free under high QPS.
+//! Random numbers of three kinds, none of which anything waits for:
+//!
+//! * [`unpredictable`]: from the kernel, for query IDs and hash seeds.
+//! * [`secure`]: from the kernel too, for nonces. There may be none yet.
+//! * [`next_u64`] and all others: a tiny, fast, per-thread non-cryptographic
+//!   PRNG (wyrand). Used for upstream selection shuffling and cache eviction,
+//!   never for anything security-sensitive. Thread-local state keeps it
+//!   lock-free under high QPS.
+//!
+//! A kernel before 5.4 may need minutes after booting to collect the entropy
+//! its generator is initialized with. Asked in the usual way it blocks until
+//! then, and so does the `getrandom` crate. A router has to answer queries
+//! before that, so nothing in here may use that crate, or `rand`, which does.
 
 use std::cell::Cell;
+use std::io;
+
+/// Random bytes nobody else can guess. While the kernel's generator is not yet
+/// initialized they are weaker than that, but the best there are.
+pub fn unpredictable<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    if kernel::getrandom(&mut bytes).is_err() && kernel::urandom(&mut bytes).is_err() {
+        bytes.fill_with(|| next_u64() as u8);
+    }
+    bytes
+}
+
+/// Random bytes good enough for nonces. `None` until the kernel's generator is
+/// initialized.
+pub fn secure<const N: usize>() -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    match kernel::getrandom(&mut bytes) {
+        Ok(()) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+        Err(_) => (kernel::initialized() && kernel::urandom(&mut bytes).is_ok()).then_some(bytes),
+    }
+}
+
+mod kernel {
+    use std::fs::File;
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    /// getrandom(2). `WouldBlock` until the generator is initialized. Linux
+    /// before 3.17 does not have the call, and some sandboxes forbid it.
+    pub fn getrandom(bytes: &mut [u8]) -> io::Result<()> {
+        let (start, len) = (bytes.as_mut_ptr(), bytes.len());
+        // SAFETY: the kernel writes at most `len` bytes from `start` on.
+        let got = unsafe { libc::syscall(libc::SYS_getrandom, start, len, libc::GRND_NONBLOCK) };
+        match usize::try_from(got) {
+            Ok(got) if got == len => Ok(()),
+            // Never for up to 256 bytes.
+            Ok(_) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Err(_) => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Never blocks, initialized or not.
+    pub fn urandom(bytes: &mut [u8]) -> io::Result<()> {
+        static FILE: OnceLock<File> = OnceLock::new();
+        let mut file = match FILE.get() {
+            Some(file) => file,
+            None => {
+                let file = File::open("/dev/urandom")?;
+                FILE.get_or_init(|| file)
+            }
+        };
+        file.read_exact(bytes)
+    }
+
+    /// Whether the generator is initialized, for kernels without getrandom(2).
+    /// Those tell only whether there is entropy left to read from /dev/random,
+    /// and use it up again. Once is enough.
+    pub fn initialized() -> bool {
+        static BEFORE: AtomicBool = AtomicBool::new(false);
+        if BEFORE.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = File::open("/dev/random").is_ok_and(|file| {
+            let mut entry = libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `entry` is one valid entry for the time of the call.
+            unsafe { libc::poll(&mut entry, 1, 0) == 1 && entry.revents == libc::POLLIN }
+        });
+        BEFORE.fetch_or(now, Ordering::Relaxed) || now
+    }
+}
 
 thread_local! {
     static STATE: Cell<u64> = Cell::new(seed());
@@ -61,6 +148,21 @@ pub fn shuffle<T>(slice: &mut [T]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_two_are_alike() {
+        assert_ne!(unpredictable::<16>(), unpredictable());
+        assert_ne!(secure::<16>().unwrap(), secure().unwrap());
+    }
+
+    /// What kernels without getrandom(2) have to do with works on others, too.
+    #[test]
+    fn there_are_random_numbers_without_getrandom() {
+        let (mut one, mut two) = ([0; 16], [0; 16]);
+        assert!(kernel::urandom(&mut one).is_ok() && kernel::urandom(&mut two).is_ok());
+        assert_ne!(one, two);
+        assert!(kernel::initialized());
+    }
 
     #[test]
     fn below_in_range() {

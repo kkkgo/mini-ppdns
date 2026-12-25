@@ -38,6 +38,7 @@ use crate::pplog::Peer;
 use crate::route::Group;
 use crate::server::{serve_tcp, serve_udp, Intake, Limits};
 use crate::settings::RemoteConfig;
+use crate::zone;
 
 use remote::{Change, Control, Event, State, Txn};
 use signals::{Request, Signals};
@@ -90,14 +91,12 @@ pub trait Source: Send + Sync + 'static {
 
 /// A configuration that passed every check that does not need to run it.
 pub struct Plan<T> {
-    /// The addresses to listen on. A query's [`Origin`] says at which of them
-    /// it came in.
+    /// The addresses to listen on, with their ports. `0.0.0.0` and `[::]` stand
+    /// for the private addresses of this host (see [`Sockets::bind`]). A
+    /// query's [`Origin`] says for which of these entries it came in.
     ///
     /// [`Origin`]: crate::route::Origin
     pub listen: Vec<String>,
-    /// Whether somebody asked for them, so that each has to be available. Of
-    /// those found out by the program itself, some will do.
-    pub listen_all: bool,
     /// The pplog server, if there is one, and what it may do.
     pub peer: Option<Arc<Peer>>,
     pub remote_config: RemoteConfig,
@@ -216,7 +215,7 @@ impl<P: Program> Host<P> {
         doc: Arc<Document>,
         old: Option<&Generation<P>>,
     ) -> Result<Generation<P>, String> {
-        let fronts = self.sockets.bind(&plan.listen, plan.listen_all).await?;
+        let fronts = self.sockets.bind(&plan.listen).await?;
         let (stop, stopped) = watch::channel(false);
         let stop = Stop(stop);
         let peer = plan.peer;
@@ -253,7 +252,7 @@ impl<P: Program> Host<P> {
                 tokio::spawn(serve_udp(sock, at, intake.clone(), stopped.clone()));
             }
             tokio::spawn(serve_tcp(tcp, at, intake.clone(), stopped.clone()));
-            log::info(&format!("listen: {}", log::hl_addr(front.addr)));
+            log::info(&format!("listen: {}", log::hl_addr(zone::show(front.addr))));
             listen.push(front.addr);
         }
 

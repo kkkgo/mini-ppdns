@@ -54,6 +54,9 @@ impl Parts {
         }
     }
 
+    /// Nothing at all. An alias is something, even one that leads to nothing,
+    /// so that no other group is asked. How long it is kept is another matter,
+    /// see [`dns::found_nothing`].
     pub fn is_nodata(&self) -> bool {
         self.rcode == Rcode::NOERROR && self.answers.is_empty()
     }

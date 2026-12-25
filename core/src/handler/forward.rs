@@ -497,21 +497,29 @@ pub(super) fn store(cache: &impl Store, info: &QueryInfo<'_>, parts: Parts, keep
         Keep::Briefly => false,
         Keep::Fully => true,
     };
-    let life = if !parts.is_negative() {
+    let nothing = dns::found_nothing(parts.rcode, &parts.answers, info.qtype);
+    let life = if !nothing {
         // An error code nobody could improve on is only worth keeping for the
         // retries that are about to come in, whatever records came with it.
         Life::Records(if confirmed { parts.min_ttl() } else { 0 })
-    } else if let Some(cap) = dns::negative_ttl_cap(&parts.authority) {
-        // A cached alias + negative result depends on both lifetimes.
-        let cap = dns::min_ttl(&parts.answers).map_or(cap, |ttl| cap.min(ttl));
-        Life::Negative { cap, confirmed }
-    } else if parts.answers.is_empty() {
-        // With no answers at all, the other sections' TTLs decide.
-        Life::Records(parts.min_ttl())
     } else {
-        // NXDOMAIN can carry CNAMEs leading to the absent target. An alias
-        // alone cannot supply a negative lifetime (RFC 2308 §5).
-        Life::Records(0)
+        // An alias in front of the "no" may change before that does.
+        let alias = dns::min_ttl(&parts.answers);
+        match (dns::negative_ttl_cap(&parts.authority), alias) {
+            (Some(soa), alias) => Life::Negative {
+                cap: alias.map_or(soa, |ttl| soa.min(ttl)),
+                confirmed,
+            },
+            // With no answers at all, the other sections' TTLs decide.
+            (None, None) => Life::Records(parts.min_ttl()),
+            // NXDOMAIN can carry CNAMEs leading to the absent target. An alias
+            // alone cannot supply a negative lifetime (RFC 2308 §5).
+            (None, Some(_)) if parts.rcode == Rcode::NXDOMAIN => Life::Records(0),
+            // A forwarder that answers from its cache may leave out the SOA.
+            // Its clients see no other answer than this, and go by how often
+            // they have got it.
+            (None, Some(cap)) => Life::Negative { cap, confirmed },
+        }
     };
     let (key, message) = seal(info, parts);
     cache.keep(key, message, life);

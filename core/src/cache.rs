@@ -740,9 +740,8 @@ impl Cache {
         let mut shard = self.shard(&key).lock();
         let now = Instant::now();
         let live_negative = shard.get(&key).is_some_and(|e| {
-            e.expires > now
-                && (e.msg.rcode == Rcode::NXDOMAIN
-                    || (e.msg.rcode == Rcode::NOERROR && e.msg.answers.is_empty()))
+            let qtype = Rtype::from_int(key.qtype);
+            e.expires > now && dns::found_nothing(e.msg.rcode, &e.msg.answers, qtype)
         });
         if live_negative {
             // Taken out and stored again, so a larger message makes room

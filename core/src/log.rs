@@ -12,6 +12,7 @@
 use std::fmt::{Display, Write as _};
 use std::io::Write as _;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +29,8 @@ pub fn init(debug: bool) {
     DEBUG.store(debug, Ordering::Relaxed);
     COLOR.store(stderr_is_tty(), Ordering::Relaxed);
     SYSTEM_TZ.store(tzdata_available(), Ordering::Relaxed);
+    #[cfg(target_arch = "mips64")]
+    spell_out_zone();
 }
 
 pub fn debug_enabled() -> bool {
@@ -54,10 +57,44 @@ fn stderr_is_tty() -> bool {
 /// practical equivalent of probing for the `Asia/Shanghai` zone. Absent on
 /// stripped embedded images, defaulting to UTC+8.
 fn tzdata_available() -> bool {
-    let dir = std::env::var_os("TZDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/usr/share/zoneinfo"));
-    dir.join("Asia/Shanghai").exists()
+    tzdata().join("Asia/Shanghai").exists()
+}
+
+/// Where the tz database is, if there is one.
+fn tzdata() -> PathBuf {
+    std::env::var_os("TZDIR").map_or_else(|| "/usr/share/zoneinfo".into(), PathBuf::from)
+}
+
+/// Replace the zone in `TZ`, or the system's where there is none, by its rule.
+///
+/// The musl that cross links into the static MIPS programs is 1.1.24, which
+/// cannot read a zone file on mips64: its `__map_file` has the kernel fill in a
+/// `struct stat` of another layout, gets a nonsensical size out of it, and local
+/// time turns into UTC. A rule needs no file.
+///
+/// Has to run before there are other threads: they may be reading the
+/// environment.
+#[cfg(target_arch = "mips64")]
+fn spell_out_zone() {
+    let zone = std::env::var("TZ").ok();
+    if let Some(rule) = zone_rule(zone.as_deref(), &tzdata()) {
+        std::env::set_var("TZ", rule);
+    }
+}
+
+/// The rule that holds from now on in `zone`, a value of `TZ`, in the form that
+/// `TZ` takes too. A zone file ends with it, between two newlines (RFC 8536,
+/// section 3.3). `None` if `zone` does not name such a file in `tzdata`, as when
+/// it is a rule itself.
+#[cfg(any(test, target_arch = "mips64"))]
+fn zone_rule(zone: Option<&str>, tzdata: &std::path::Path) -> Option<String> {
+    let name = zone.map_or("/etc/localtime", |z| z.trim_start_matches(':'));
+    let file = std::fs::read(tzdata.join(name)).ok()?;
+    // Version 1 has no such line.
+    let (version, rest) = file.strip_prefix(b"TZif")?.split_first()?;
+    let rule = rest.strip_suffix(b"\n")?.rsplit(|b| *b == b'\n').next()?;
+    let usable = *version >= b'2' && !rule.is_empty() && rule.iter().all(u8::is_ascii_graphic);
+    usable.then(|| String::from_utf8_lossy(rule).into_owned())
 }
 
 /// Append `YYYY/MM/DD HH:MM:SS ` in the system-local zone (or UTC+8 fallback).
@@ -288,6 +325,47 @@ pub fn query(q: &Query) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zone_file_ends_with_the_rule_for_now() {
+        let dir = std::env::temp_dir().join(format!("mini-ppdns-zones-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Asia")).unwrap();
+        let rule = |zone: &str| zone_rule(Some(zone), &dir);
+        let of_file = |file: &[u8]| {
+            std::fs::write(dir.join("Asia/Shanghai"), file).unwrap();
+            rule("Asia/Shanghai")
+        };
+        let berlin = b"TZif3\0\n\xff\nCET-1CEST,M3.5.0,M10.5.0/3\n";
+        assert_eq!(
+            of_file(berlin).as_deref(),
+            Some("CET-1CEST,M3.5.0,M10.5.0/3")
+        );
+        assert_eq!(of_file(b"TZif2\0\nCST-8\n").as_deref(), Some("CST-8"));
+        assert_eq!(rule(":Asia/Shanghai").as_deref(), Some("CST-8"));
+        let path = dir.join("Asia/Shanghai");
+        let elsewhere = std::path::Path::new("/nonexistent");
+        assert_eq!(
+            zone_rule(path.to_str(), elsewhere).as_deref(),
+            Some("CST-8")
+        );
+        // What names no file stays as it is.
+        for zone in ["CST-8", "", "Asia/Nowhere", "Asia"] {
+            assert_eq!(rule(zone), None, "{zone:?}");
+        }
+        // Setting a variable to text with a NUL in it panics.
+        for file in [
+            &b"TZif\0\0\nCST-8\n"[..], // version 1
+            b"TZif2\0\n\n",
+            b"TZif2\0\nCST\0-8\n",
+            b"TZif2\0\nCST-8",
+            b"TZif",
+            b"text2\nCST-8\n",
+            b"",
+        ] {
+            assert_eq!(of_file(file), None, "{file:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn civil_date_epoch_and_known_dates() {

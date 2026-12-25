@@ -351,16 +351,10 @@ impl<'a> Race<'a> {
 /// Give this attempt its own DNS transaction ID, in place. Every hop draws
 /// independently: the copies of one query that go out together, and those of a
 /// later stage, must not share an ID (RFC 5452 §9 — ID entropy is per-query,
-/// not per-client-request). Uses `getrandom` rather than
-/// [`rng::next_u64`], which is explicitly documented as non-cryptographic; on
-/// failure the ID built by [`dns::build_upstream_query`] (already CSPRNG)
-/// stands.
+/// not per-client-request).
 fn randomize_id(query: &mut [u8]) {
-    if query.len() >= 2 {
-        let mut id = [0u8; 2];
-        if getrandom::fill(&mut id).is_ok() {
-            query[0..2].copy_from_slice(&id);
-        }
+    if let Some(id) = query.first_chunk_mut::<2>() {
+        *id = rng::unpredictable();
     }
 }
 

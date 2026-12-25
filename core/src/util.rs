@@ -4,6 +4,8 @@
 
 use std::net::{IpAddr, Ipv6Addr};
 
+use crate::rng;
+
 // ---- keyed hash ----
 //
 // rapidhashNano, ported from the reference C implementation
@@ -16,8 +18,8 @@ use std::net::{IpAddr, Ipv6Addr};
 // 1. The output is well distributed enough to index a hash table directly, so
 //    the cache's shard index files entries under it (`cache::Shard`) instead
 //    of hashing the key a second time.
-// 2. It is seeded per process from `getrandom`, so which shard a name lands in
-//    is not attacker-predictable.
+// 2. It is seeded per process at random, so which shard a name lands in is not
+//    attacker-predictable.
 
 const SECRET: [u64; 8] = [
     0x2d358dccaa6c78a5,
@@ -39,11 +41,8 @@ const SECRET: [u64; 8] = [
 fn mixed_seed() -> u64 {
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SEED.get_or_init(|| {
-        let mut b = [0u8; 8];
-        // Only DoS resistance rides on this, never correctness, so a failure
-        // degrades to a fixed seed rather than taking the process down.
-        let _ = getrandom::fill(&mut b);
-        let seed = u64::from_ne_bytes(b);
+        // Only DoS resistance rides on this, never correctness.
+        let seed = u64::from_ne_bytes(rng::unpredictable());
         seed ^ mix(seed ^ SECRET[2], SECRET[1])
     })
 }
@@ -214,7 +213,7 @@ pub fn format_upstream_addr(addr: &str) -> String {
 }
 
 /// Ensure a host authority carries an explicit port, bracketing bare IPv6.
-fn normalize_host_port(rest: &str) -> String {
+pub(crate) fn normalize_host_port(rest: &str) -> String {
     // Already bracketed IPv6: "[host]" or "[host]:port".
     if let Some(after) = rest.strip_prefix('[') {
         if let Some(idx) = after.find(']') {
@@ -226,8 +225,9 @@ fn normalize_host_port(rest: &str) -> String {
             return format!("[{host}]:53");
         }
     }
-    // Bare IPv6 literal → bracket and add :53.
-    if rest.parse::<Ipv6Addr>().is_ok() {
+    // Bare IPv6 literal, possibly with a `%zone` → bracket and add :53.
+    let ip = rest.split_once('%').map_or(rest, |(ip, _)| ip);
+    if ip.parse::<Ipv6Addr>().is_ok() {
         return format!("[{rest}]:53");
     }
     // IPv4 or hostname: keep if it already has a port, else add :53.
@@ -255,6 +255,10 @@ mod tests {
             ("tcp://1.1.1.1:53", "tcp://1.1.1.1:53"),
             ("tcp://1.1.1.1", "tcp://1.1.1.1:53"),
             ("tcp+pipeline://9.9.9.9", "tcp+pipeline://9.9.9.9:53"),
+            ("fe80::1%br-lan", "udp://[fe80::1%br-lan]:53"),
+            ("tcp://fe80::1%3", "tcp://[fe80::1%3]:53"),
+            ("[fe80::1%br-lan]", "udp://[fe80::1%br-lan]:53"),
+            ("[fe80::1%br-lan]:5353", "udp://[fe80::1%br-lan]:5353"),
         ];
         for (input, want) in cases {
             assert_eq!(format_upstream_addr(input), want, "input={input}");

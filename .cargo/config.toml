@@ -1,0 +1,22 @@
+# The 64-bit MIPS targets need soft-float explicitly, the 32-bit ones have it by
+# default. Many routers have no FPU, and unless the kernel emulates one, the
+# first FPU instruction kills the process with SIGILL. The pinned nightly (see
+# release.yml) warns that it does not know the feature, but passes it on to
+# LLVM; later versions of rustc are going to refuse it.
+#
+# MIPS musl targets link dynamically by default. Such a program only starts on a
+# system that has musl's loader for the same ABI and libgcc_s, so all four are
+# made static. The std that build-std compiles for that asks for libunwind:
+# stub/libunwind.a is a linker script that names GCC's libgcc_eh instead.
+
+[target.mips64-unknown-linux-muslabi64]
+rustflags = ["-C", "target-feature=+crt-static,+soft-float", "-C", "link-self-contained=no", "-L", "native=.cargo/stub"]
+
+[target.mips64el-unknown-linux-muslabi64]
+rustflags = ["-C", "target-feature=+crt-static,+soft-float", "-C", "link-self-contained=no", "-L", "native=.cargo/stub"]
+
+[target.mips-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=no", "-L", "native=.cargo/stub"]
+
+[target.mipsel-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=no", "-L", "native=.cargo/stub"]

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ppdns_core::util::v6_is_link_local;
+use ppdns_core::zone::if_name;
 
 /// Used for a `dns://` upstream when nothing usable was found.
 pub const DEFAULT_SERVERS: [IpAddr; 2] = [
@@ -83,19 +84,6 @@ impl fmt::Display for Selector {
             Selector::Iface(n) => write!(f, "dns://{n}"),
         }
     }
-}
-
-/// Whether `name` can be a kernel interface name, as `SO_BINDTODEVICE` needs:
-/// 1 to `IFNAMSIZ - 1` bytes, not `.` or `..`, and no `/`, `:` or whitespace
-/// (the kernel's own `dev_valid_name` rules).
-pub fn valid_ifname(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < libc::IF_NAMESIZE
-        && name != "."
-        && name != ".."
-        && !name
-            .chars()
-            .any(|c| c == '/' || c == ':' || c.is_whitespace())
 }
 
 /// One lookup to perform: a selector, and for `dns://%` the egress interface
@@ -446,19 +434,6 @@ fn indexed_links(dir: &str, source: &str, parse: fn(&str) -> Vec<IpAddr>) -> Vec
         .collect()
 }
 
-fn if_name(index: u32) -> Option<String> {
-    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: `buf` is IF_NAMESIZE bytes, which is what if_indextoname writes
-    // at most, NUL included.
-    let p = unsafe { libc::if_indextoname(index, buf.as_mut_ptr()) };
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: on success `buf` holds a NUL-terminated name.
-    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
-    name.to_str().ok().map(str::to_string)
-}
-
 /// Servers NetworkManager learned over DHCP, from its
 /// `/run/NetworkManager/devices/<index>` file.
 fn networkmanager_servers(text: &str) -> Vec<IpAddr> {
@@ -792,16 +767,6 @@ mod tests {
         assert_eq!(Selector::parse("udp://10.0.0.1"), None);
         assert_eq!(Selector::Auto.to_string(), "dns://%");
         assert_eq!(Selector::Iface("wan".into()).to_string(), "dns://wan");
-    }
-
-    #[test]
-    fn interface_names_follow_the_kernels_rules() {
-        for ok in ["eth0", "pppoe-wan", "br-lan", "eth0.6", "abcdefghijklmno"] {
-            assert!(valid_ifname(ok), "{ok}");
-        }
-        for bad in ["", ".", "..", "a/b", "eth0:1", "a b", "abcdefghijklmnop"] {
-            assert!(!valid_ifname(bad), "{bad:?}");
-        }
     }
 
     #[test]

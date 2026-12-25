@@ -333,7 +333,10 @@ impl<S: Source> Session<S> {
 
     /// Do what a packet from the server asks for.
     async fn hear(&mut self, packet: &[u8]) {
-        let session = self.ctl.peer.session();
+        // The server learns of a session from the first packet in it.
+        let Some(session) = self.ctl.peer.session() else {
+            return;
+        };
         let mut plain = Vec::new();
         let Some(frames) = self.ctl.peer.open(packet, &mut plain) else {
             return;

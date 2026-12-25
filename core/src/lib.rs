@@ -51,3 +51,4 @@ pub mod sync;
 pub mod sysinfo;
 pub mod upstream;
 pub mod util;
+pub mod zone;

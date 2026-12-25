@@ -12,12 +12,13 @@ use domain::base::{MessageBuilder, Name};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
-use crate::dns;
+use crate::{dns, rng};
 
 pub fn query_for(name: &str, qtype: Rtype) -> Vec<u8> {
     let mut b = MessageBuilder::new_vec();
     b.header_mut().set_rd(true);
-    b.header_mut().set_random_id();
+    b.header_mut()
+        .set_id(u16::from_ne_bytes(rng::unpredictable()));
     let mut q = b.question();
     q.push((Name::<Vec<u8>>::from_str(name).unwrap(), qtype))
         .unwrap();

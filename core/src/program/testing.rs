@@ -60,7 +60,6 @@ impl Source for Small {
         }
         Ok(Plan {
             listen,
-            listen_all: true,
             peer: pplog.peer(&mut warnings),
             remote_config: pplog.remote_config,
             warnings,

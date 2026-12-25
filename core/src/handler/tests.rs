@@ -337,16 +337,14 @@ fn next_negative_ttl(cache: &Cache, name: &str, qtype: Rtype) -> u32 {
     cache.store_negative(key, msg, 86_400, true)
 }
 
-fn cname_negative_parts(alias_ttl: u32, soa: Option<(u32, u32)>) -> Parts {
+/// An alias to `missing.example.`, which `rcode` is said of.
+fn cname_negative_parts(rcode: Rcode, alias_ttl: u32, soa: Option<(u32, u32)>) -> Parts {
     let query = parse_resp(&client_query("alias.example.", Rtype::A));
     let mut parts = match soa {
-        Some((ttl, minimum)) => Parts::from_msg(&parse_resp(&negative(
-            &query,
-            Rcode::NXDOMAIN,
-            ttl,
-            minimum,
-        ))),
-        None => Parts::empty(Rcode::NXDOMAIN),
+        Some((ttl, minimum)) => {
+            Parts::from_msg(&parse_resp(&negative(&query, rcode, ttl, minimum)))
+        }
+        None => Parts::empty(rcode),
     };
     parts.answers.push(cname_rec_with_ttl(
         "alias.example.",
@@ -357,8 +355,17 @@ fn cname_negative_parts(alias_ttl: u32, soa: Option<(u32, u32)>) -> Parts {
 }
 
 #[test]
-fn cname_nxdomain_cache_respects_soa_and_alias_lifetimes() {
-    for lite in [false, true] {
+fn an_alias_to_nothing_respects_soa_and_alias_lifetimes() {
+    let without_soa = |rcode| match rcode {
+        // A negative without SOA stays at the 1s floor.
+        Rcode::NXDOMAIN => 1,
+        _ => crate::cache::NEG_TTL_FLOOR,
+    };
+    let rcodes = [Rcode::NXDOMAIN, Rcode::NOERROR];
+    for (lite, rcode) in [false, true]
+        .into_iter()
+        .flat_map(|l| rcodes.map(|r| (l, r)))
+    {
         for (alias_ttl, soa, expected) in [
             (300, Some((900, 5)), 5),
             (300, Some((5, 900)), 5),
@@ -366,15 +373,14 @@ fn cname_nxdomain_cache_respects_soa_and_alias_lifetimes() {
             (300, Some((900, 900)), crate::cache::NEG_TTL_FLOOR),
             (300, Some((0, 900)), 1),
             (0, Some((900, 900)), 1),
-            // A negative without SOA stays at the 1s floor.
-            (300, None, 1),
+            (300, None, without_soa(rcode)),
         ] {
             for keep in [Keep::Briefly, Keep::Fully] {
                 let mut h = mk(dead(), dead());
                 h.lite = lite;
                 let owned = info_for("alias.example.", Rtype::A);
                 let info = owned.info();
-                let mut parts = cname_negative_parts(alias_ttl, soa);
+                let mut parts = cname_negative_parts(rcode, alias_ttl, soa);
                 if lite {
                     parts.apply_lite(&info);
                 }
@@ -383,9 +389,9 @@ fn cname_nxdomain_cache_respects_soa_and_alias_lifetimes() {
                 let (cached, ttl) = h.main.cache.get(&key).expect("negative cached");
                 assert!(
                     (expected.saturating_sub(1).max(1)..=expected).contains(&ttl),
-                    "lite={lite} {keep:?} alias={alias_ttl} soa={soa:?}: expected about {expected}s, got {ttl}s"
+                    "lite={lite} {rcode} {keep:?} alias={alias_ttl} soa={soa:?}: expected about {expected}s, got {ttl}s"
                 );
-                assert_eq!(cached.rcode, Rcode::NXDOMAIN);
+                assert_eq!(cached.rcode, rcode);
                 assert_eq!(cached.answers.len(), 1, "keep the alias in the answer");
                 assert_eq!(cached.answers[0].ttl().as_secs(), alias_ttl);
 
@@ -399,7 +405,7 @@ fn cname_nxdomain_cache_respects_soa_and_alias_lifetimes() {
                     ),
                     FastOutcome::Reply(None)
                 ));
-                assert_eq!(parse_resp(&out).header().rcode(), Rcode::NXDOMAIN);
+                assert_eq!(parse_resp(&out).header().rcode(), rcode);
                 assert!(first_ttl(&out).unwrap() <= expected);
                 h.main
                     .cache
@@ -411,23 +417,38 @@ fn cname_nxdomain_cache_respects_soa_and_alias_lifetimes() {
 }
 
 #[test]
-fn cname_nxdomain_bursts_only_confirm_one_period() {
-    let h = mk(dead(), dead());
-    let owned = info_for("alias.example.", Rtype::A);
-    let key = cache_key("alias.example.", Rtype::A);
-    for _ in 0..12 {
-        store(
-            &*h.fall.cache,
-            &owned.info(),
-            cname_negative_parts(86_400, Some((86_400, 86_400))),
-            Keep::Fully,
+fn bursts_of_an_alias_to_nothing_only_confirm_one_period() {
+    for rcode in [Rcode::NXDOMAIN, Rcode::NOERROR] {
+        let h = mk(dead(), dead());
+        let owned = info_for("alias.example.", Rtype::A);
+        let key = cache_key("alias.example.", Rtype::A);
+        for _ in 0..12 {
+            store(
+                &*h.fall.cache,
+                &owned.info(),
+                cname_negative_parts(rcode, 86_400, Some((86_400, 86_400))),
+                Keep::Fully,
+            );
+            assert!(h.fall.cache.get(&key).unwrap().1 <= crate::cache::NEG_TTL_FLOOR);
+        }
+        assert_eq!(
+            next_negative_ttl(&h.fall.cache, "alias.example.", Rtype::A),
+            crate::cache::NEG_TTL_FLOOR * 2
         );
-        assert!(h.fall.cache.get(&key).unwrap().1 <= crate::cache::NEG_TTL_FLOOR);
     }
-    assert_eq!(
-        next_negative_ttl(&h.fall.cache, "alias.example.", Rtype::A),
-        crate::cache::NEG_TTL_FLOOR * 2
-    );
+}
+
+/// To those who ask for the alias itself it is the answer.
+#[test]
+fn an_alias_lives_by_its_own_ttl_where_it_was_asked_for() {
+    for qtype in [Rtype::CNAME, Rtype::ANY] {
+        let h = mk(dead(), dead());
+        let owned = info_for("alias.example.", qtype);
+        let parts = cname_negative_parts(Rcode::NOERROR, 7200, Some((5, 5)));
+        store(&*h.main.cache, &owned.info(), parts, Keep::Fully);
+        let ttl = cached_ttl(&h.main.cache, "alias.example.", qtype).unwrap();
+        assert!((7199..=7200).contains(&ttl), "{qtype}: {ttl}s");
+    }
 }
 
 #[test]

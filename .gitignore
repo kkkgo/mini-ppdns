@@ -52,5 +52,6 @@ git/
 # Rust build artifacts
 /target
 .c*
+!.cargo/
 r*.md
 /evaluation

@@ -15,6 +15,7 @@ use tokio::time::timeout_at;
 use super::pool::Pool;
 use super::{is_complete, is_reply_to, reply_matches, Asking, Failure, Upstream};
 use crate::dns::question_end;
+use crate::zone::ZonedAddr;
 
 const UDP_RECV_BUF: usize = 4096;
 /// The truncation bit, in the third byte of a message.
@@ -30,7 +31,7 @@ enum Kind {
 /// across queries (far fewer syscalls than dialing per query) while each query
 /// still owns its socket for the recv, preserving fast failover on a dead peer.
 pub struct Do53 {
-    addr: SocketAddr,
+    addr: ZonedAddr,
     kind: Kind,
     /// The normalized `scheme://host:port`.
     label: Arc<str>,
@@ -77,7 +78,7 @@ impl UdpConn {
 struct Lease<'a> {
     pool: &'a Pool<UdpConn>,
     conn: Option<UdpConn>,
-    heard: Instant,
+    opened: Instant,
 }
 
 impl Lease<'_> {
@@ -94,7 +95,6 @@ impl Lease<'_> {
         let conn = self.conn.as_mut().expect("held until dropped");
         loop {
             let reply = conn.recv().await?;
-            self.heard = Instant::now();
             // Accept only a reply that matches the transaction ID *and* echoes
             // the question (RFC 5452 defence-in-depth: rejects off-path spoofs
             // and stale duplicates from a prior query on this reused socket).
@@ -112,7 +112,7 @@ impl Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.pool.put(conn, self.heard);
+            self.pool.put(conn, self.opened);
         }
     }
 }
@@ -126,7 +126,7 @@ fn is_truncated(reply: &[u8]) -> bool {
 }
 
 impl Do53 {
-    fn new(addr: SocketAddr, kind: Kind, label: Arc<str>) -> Do53 {
+    fn new(addr: ZonedAddr, kind: Kind, label: Arc<str>) -> Do53 {
         Do53 {
             addr,
             kind,
@@ -149,23 +149,23 @@ impl Do53 {
             "tcp" | "tcp+pipeline" => Kind::Tcp,
             other => return Err(format!("unsupported upstream scheme {other:?}")),
         };
-        let addr: SocketAddr = rest
-            .parse()
-            .map_err(|_| format!("upstream address must be ip:port, got {rest:?}"))?;
+        let addr = ZonedAddr::parse(rest)
+            .ok_or_else(|| format!("upstream address must be ip:port, got {rest:?}"))?;
         Ok(Do53::new(addr, kind, Arc::from(url)))
     }
 
     /// The server at `ip`, over UDP on port 53.
     pub fn udp53(ip: IpAddr) -> Do53 {
         let addr = SocketAddr::new(ip, 53);
-        Do53::new(addr, Kind::Udp, Arc::from(format!("udp://{addr}")))
+        Do53::new(addr.into(), Kind::Udp, Arc::from(format!("udp://{addr}")))
     }
 
-    /// Bind this upstream's sockets to `device`. A loopback upstream stays
-    /// unbound: loopback addresses are only reachable through `lo`, so a socket
-    /// tied to any other interface could never reach it.
+    /// Bind this upstream's sockets to `device`. Those of an upstream that is
+    /// only reachable through one interface stay unbound, since they could not
+    /// reach it from any other: a loopback address goes with `lo`, and one with
+    /// a zone names the interface itself.
     pub fn bound_to(mut self, device: Option<&Arc<str>>) -> Do53 {
-        if !self.addr.ip().is_loopback() {
+        if !self.addr.ip().is_loopback() && !self.addr.has_zone() {
             self.device = device.cloned();
         }
         self
@@ -182,7 +182,8 @@ impl Do53 {
     }
 
     async fn dial_udp(&self) -> std::io::Result<UdpSocket> {
-        let any: IpAddr = if self.addr.is_ipv4() {
+        let addr = self.addr.resolve()?;
+        let any: IpAddr = if addr.is_ipv4() {
             Ipv4Addr::UNSPECIFIED.into()
         } else {
             Ipv6Addr::UNSPECIFIED.into()
@@ -191,21 +192,22 @@ impl Do53 {
         if let Some(dev) = &self.device {
             s.bind_device(Some(dev.as_bytes()))?;
         }
-        s.connect(self.addr).await?;
+        s.connect(addr).await?;
         Ok(s)
     }
 
     async fn dial_tcp(&self) -> std::io::Result<TcpStream> {
+        let addr = self.addr.resolve()?;
         let stream = match &self.device {
-            None => TcpStream::connect(self.addr).await?,
+            None => TcpStream::connect(addr).await?,
             Some(dev) => {
-                let s = if self.addr.is_ipv4() {
+                let s = if addr.is_ipv4() {
                     TcpSocket::new_v4()?
                 } else {
                     TcpSocket::new_v6()?
                 };
                 s.bind_device(Some(dev.as_bytes()))?;
-                s.connect(self.addr).await?
+                s.connect(addr).await?
             }
         };
         // Each query is one complete write the upstream is waiting for:
@@ -260,19 +262,19 @@ impl Do53 {
 
     /// Send `query` over a pooled socket, or a fresh one.
     async fn send_udp(&self, query: &[u8]) -> std::io::Result<Lease<'_>> {
-        let lease = |conn, heard| Lease {
+        let lease = |conn, opened| Lease {
             pool: &self.idle_udp,
             conn: Some(conn),
-            heard,
+            opened,
         };
-        if let Some((conn, heard)) = self.idle_udp.take() {
+        if let Some((conn, opened)) = self.idle_udp.take() {
             // A pooled socket can outlive the path it was connected over: its
             // bound interface was re-created, its source address went away
             // with a PPP redial, or an ICMP error from an earlier exchange is
             // pending on it. Each of those fails the send at once and says
             // nothing about the upstream, so the query moves to a fresh socket.
             if conn.send(query).await.is_ok() {
-                return Ok(lease(conn, heard));
+                return Ok(lease(conn, opened));
             }
         }
         let conn = UdpConn {
@@ -343,7 +345,7 @@ pub fn merge(list: &mut Vec<Do53>, extra: impl IntoIterator<Item = Do53>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::pool::MAX_IDLE_AGE;
+    use super::super::pool::MAX_AGE;
     use super::super::testing::*;
     use super::super::tests::questionless_edns_reply;
     use super::*;
@@ -368,7 +370,9 @@ mod tests {
             Do53::parse("tcp+pipeline://1.2.3.4:53").unwrap().kind,
             Kind::Tcp
         );
-        assert!(Do53::parse("udp://[::1]:53").unwrap().addr.is_ipv6());
+        assert!(Do53::parse("udp://[::1]:53").unwrap().addr.ip().is_ipv6());
+        assert!(Do53::parse("udp://[fe80::1%br-lan]:53").is_ok());
+        assert!(Do53::parse("udp://[fe80::1%br lan]:53").is_err());
         assert!(Do53::parse("1.2.3.4:53").is_err()); // no scheme
         assert!(Do53::parse("https://1.2.3.4:443").is_err()); // unsupported
     }
@@ -668,7 +672,7 @@ mod tests {
         {
             let mut idle = up.idle_tcp.0.lock();
             assert_eq!(idle.len(), 1, "one connection pooled");
-            idle[0].1 -= MAX_IDLE_AGE + Duration::from_secs(1);
+            idle[0].1 -= MAX_AGE + Duration::from_secs(1);
         }
         ask(&up, &query(), limit).await.unwrap();
         assert_eq!(
@@ -785,21 +789,38 @@ mod tests {
             ask(&up, &query(), limit).await.unwrap();
         }
         assert_eq!(distinct(&ports), 1, "pool must be reused");
-        up.idle_udp.0.lock()[0].1 -= MAX_IDLE_AGE + Duration::from_secs(1);
+        up.idle_udp.0.lock()[0].1 -= MAX_AGE + Duration::from_secs(1);
         ask(&up, &query(), limit).await.unwrap();
         assert_eq!(distinct(&ports), 2, "an over-idle socket was reused");
         assert_eq!(up.idle_udp.0.lock().len(), 1, "and is gone");
     }
 
+    /// However busy it is, or its port would be the same for hours.
+    #[tokio::test]
+    async fn a_pooled_socket_is_given_up_after_a_while() {
+        let (url, ports) = mock_listing_ports(Duration::ZERO).await;
+        let up = Do53::parse(&url).unwrap();
+        for used in [1, 1, 1, 2] {
+            ask(&up, &query(), Duration::from_millis(500))
+                .await
+                .unwrap();
+            assert_eq!(distinct(&ports), used);
+            up.idle_udp.0.lock()[0].1 -= MAX_AGE * 2 / 5;
+        }
+    }
+
     #[test]
-    fn a_loopback_upstream_is_never_bound_to_an_interface() {
+    fn an_upstream_that_goes_with_one_interface_is_never_bound_to_another() {
         let dev: Arc<str> = Arc::from("eth0");
-        let lo = Do53::parse("udp://127.0.0.1:53")
-            .unwrap()
-            .bound_to(Some(&dev));
-        assert_eq!(lo.device, None);
-        let lo6 = Do53::parse("udp://[::1]:53").unwrap().bound_to(Some(&dev));
-        assert_eq!(lo6.device, None);
+        for own in [
+            "127.0.0.1:53",
+            "[::1]:53",
+            "[fe80::1%br-lan]:53",
+            "[fe80::1%3]:53",
+        ] {
+            let up = Do53::parse(&format!("udp://{own}")).unwrap();
+            assert_eq!(up.bound_to(Some(&dev)).device, None, "{own}");
+        }
         let wan = Do53::udp53("192.0.2.1".parse().unwrap()).bound_to(Some(&dev));
         assert_eq!(wan.device.as_deref(), Some("eth0"));
         assert_eq!(&*wan.label, "udp://192.0.2.1:53");

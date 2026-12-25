@@ -8,22 +8,23 @@ use crate::sync::Mutex;
 
 /// Cap on idle connections retained per pool (bounds fd usage under bursts).
 const MAX_IDLE_CONNS: usize = 128;
-/// How long after the upstream was last heard on a connection it may still be
-/// reused. Comfortably under the shortest NAT/conntrack idle timeouts a home
-/// router runs with, so a reused connection is one the path still carries. It
-/// also keeps a quiet forwarder from asking out of one source port for hours,
-/// which would leave an off-path forger only the ID to guess.
-pub(super) const MAX_IDLE_AGE: Duration = Duration::from_secs(10);
+/// For how long after the moment noted with it a connection may be reused.
+/// Comfortably under the shortest NAT/conntrack idle timeouts a home router
+/// runs with, so a reused connection is one the path still carries.
+pub(super) const MAX_AGE: Duration = Duration::from_secs(10);
 
-/// Idle connections to one upstream, each with the moment the upstream was
-/// last heard on it.
+/// Idle connections to one upstream, each with the moment its age counts from:
+///
+/// * For a TCP connection it is when the upstream was last heard on it.
+/// * For a UDP socket it is when it was opened, however busy it has been since.
+///   Its port is half of what an off-path forger has to guess (RFC 5452), and
+///   may not stay the same for as long as there are queries.
 ///
 /// A connection that a NAT or firewall has forgotten, or that was opened over a
 /// path since replaced, answers nothing and gives no sign of it, so a query on
-/// it burns the whole deadline. Hence both rules: a connection is reused only
-/// within `MAX_IDLE_AGE` of being heard, and a query that does run into its
-/// deadline has to [`clear`](Pool::clear) the pool, or every connection in it
-/// would cost one more.
+/// it burns the whole deadline. Hence the limit, and a query that does run into
+/// its deadline has to [`clear`](Pool::clear) the pool, or every connection in
+/// it would cost one more.
 pub struct Pool<T>(pub(super) Mutex<Vec<(T, Instant)>>);
 
 impl<T> Default for Pool<T> {
@@ -36,19 +37,19 @@ impl<T> Pool<T> {
     /// The connection returned last, as the one most likely to be good.
     pub fn take(&self) -> Option<(T, Instant)> {
         let mut idle = self.0.lock();
-        while let Some((conn, heard)) = idle.pop() {
-            if heard.elapsed() <= MAX_IDLE_AGE {
-                return Some((conn, heard));
+        while let Some((conn, since)) = idle.pop() {
+            if since.elapsed() <= MAX_AGE {
+                return Some((conn, since));
             }
         }
         None
     }
 
-    /// Keep `conn`, on which the upstream was last heard at `heard`.
-    pub fn put(&self, conn: T, heard: Instant) {
+    /// Keep `conn`, whose age counts from `since`.
+    pub fn put(&self, conn: T, since: Instant) {
         let mut idle = self.0.lock();
         if idle.len() < MAX_IDLE_CONNS {
-            idle.push((conn, heard));
+            idle.push((conn, since));
         }
     }
 
